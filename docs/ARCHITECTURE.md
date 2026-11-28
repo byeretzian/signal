@@ -78,10 +78,31 @@ MusicBrainz requests use:
 ListenBrainz artist popularity uses its typed batch endpoint with one MusicBrainz artist ID per
 refresh. The adapter sends an optional user token, honors `X-RateLimit-Reset-In` on retries, validates
 the returned artist ID and nonnegative counts, and records the cumulative metric semantics in
-snapshot metadata. Refreshing the same artist twice on one calendar day updates the existing row.
+snapshot metadata. The UTC date comes from the observation. Manual refreshes can update the
+current day's row until daily collection records it. Collection then preserves its snapshot ID
+and values for the digest. An interruption leaves an observation gap if no run succeeds that day.
+Imported artists are placed on a provider-neutral watchlist. The same ingestion function powers
+single-artist API refreshes, batch watchlist refreshes, and the scheduler-ready command-line entry
+point, so collection behavior does not depend on a particular transport.
 
 API requests receive correlation IDs. Agent runs receive run IDs. Tool and provider calls record
 duration and outcome without logging credentials.
+
+## Daily workflows
+
+Cloud Scheduler invokes one Cloud Run collector task at 02:00 UTC. A Postgres transaction
+locks the UTC day's collection and uses per-artist savepoints to retain the successful
+observations when individual artists fail. The collection outcome and registered workflow
+triggers commit together. A separate drafter claims queued runs with row locks and commits
+a complete draft and its evidence in one transaction. Restarting before the commit leaves
+the run queued.
+
+The artist-growth digest uses `calculate_growth` on exact ListenBrainz endpoints 30 days
+apart and records IDs, dates, and listener counts in the reviewed draft. An optional model can
+highlight a verified result. A human approves the draft hash under a reviewer login, and a
+publisher with a separate database role checks the hash before inserting the publication.
+Undo records a timestamp and actor and removes the entry from active digest history. The
+watchlist freshness report uses the same queue and drafter and ends with a read-only result.
 
 ## Failure semantics
 
@@ -99,7 +120,6 @@ duration and outcome without logging credentials.
 
 ## Future seams
 
-- Schedule recurring ListenBrainz refreshes after the manual ingestion seam is proven.
 - Add a cache implementation behind the provider rather than inside routes.
 - Expose tools via MCP.
 - Persist agent/tool run events to an observability store.

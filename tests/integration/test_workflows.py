@@ -1,0 +1,283 @@
+"""Workflow evaluations using explicitly labeled synthetic inputs."""
+
+from __future__ import annotations
+
+import os
+import uuid
+from collections.abc import Iterator
+from datetime import timedelta
+from pathlib import Path
+
+import pytest
+from sqlalchemy import Engine, create_engine, event, func, select, text
+from sqlalchemy.exc import IntegrityError, ProgrammingError
+from sqlalchemy.orm import Session
+
+from signal_app.api import collection_status, digest_history
+from signal_app.collect_metrics import collect
+from signal_app.db import Base
+from signal_app.digest_publisher import publish, undo
+from signal_app.digest_review import approve
+from signal_app.domain import ArtistListeningMetrics
+from signal_app.models import (
+    Artist,
+    ArtistExternalId,
+    ArtistMetricSnapshot,
+    DigestPublication,
+    WorkflowRun,
+    utc_now,
+)
+from signal_app.providers.errors import ProviderError
+from signal_app.tracking import track_artist
+from signal_app.workflows import FRESHNESS, GROWTH, draft_hash, draft_next
+
+
+class SyntheticProvider:
+    def __init__(self, *, fail: bool = False) -> None:
+        self.fail = fail
+        self.calls: list[str] = []
+
+    def get_artist_metrics(self, artist_external_id: str) -> ArtistListeningMetrics:
+        self.calls.append(artist_external_id)
+        if self.fail and artist_external_id == "synthetic-bad":
+            raise ProviderError("Synthetic provider outage")
+        return ArtistListeningMetrics(
+            source="listenbrainz",
+            external_id=artist_external_id,
+            listen_count=300,
+            listener_count=150,
+            metadata={"fixture": "synthetic, simulates a successful provider observation"},
+        )
+
+
+@pytest.fixture
+def workflow_db(tmp_path: Path) -> Iterator[Engine]:
+    postgres_url = os.getenv("SIGNAL_TEST_POSTGRES_URL")
+    if not postgres_url:
+        engine = create_engine(f"sqlite+pysqlite:///{tmp_path / 'workflow.db'}")
+
+        @event.listens_for(engine, "connect")
+        def foreign_keys(connection, _) -> None:
+            connection.execute("PRAGMA foreign_keys = ON")
+
+        Base.metadata.create_all(engine)
+        yield engine
+        engine.dispose()
+        return
+
+    schema = f"test_workflow_{uuid.uuid4().hex}"
+    admin = create_engine(postgres_url)
+    with admin.begin() as connection:
+        connection.execute(text(f"CREATE SCHEMA {schema}"))
+    engine = create_engine(postgres_url, connect_args={"options": f"-c search_path={schema}"})
+    try:
+        Base.metadata.create_all(engine)
+        yield engine
+    finally:
+        engine.dispose()
+        with admin.begin() as connection:
+            connection.execute(text(f"DROP SCHEMA {schema} CASCADE"))
+        admin.dispose()
+
+
+def seed_artist(
+    session: Session,
+    suffix: str,
+    history_source: str | None = None,
+    *,
+    synthetic_marker: bool = False,
+) -> Artist:
+    artist = Artist(name=f"Synthetic {suffix}")
+    artist.external_ids.append(
+        ArtistExternalId(provider="musicbrainz", external_id=f"synthetic-{suffix}")
+    )
+    session.add(artist)
+    session.flush()
+    track_artist(session, artist)
+    if history_source:
+        session.add(
+            ArtistMetricSnapshot(
+                artist_id=artist.id,
+                source=history_source,
+                snapshot_date=utc_now().date() - timedelta(days=30),
+                listener_count=100,
+                listen_count=200,
+                provider_metadata={"fixture": "synthetic history", "synthetic": synthetic_marker},
+            )
+        )
+        session.commit()
+    return artist
+
+
+def test_collection_restart_then_exact_approval_publish_retry_and_undo(workflow_db: Engine) -> None:
+    provider = SyntheticProvider()
+    with Session(workflow_db) as session:
+        artist = seed_artist(session, "artist", "listenbrainz")
+        day = collect(session, provider, "synthetic-execution").snapshot_date
+        artist_id = artist.id
+    with Session(workflow_db) as restarted_worker:
+        result = collect(restarted_worker, provider, "synthetic-same-day-retry")
+        assert provider.calls == ["synthetic-artist"]
+        assert (
+            restarted_worker.scalar(
+                select(ArtistMetricSnapshot).where(
+                    ArtistMetricSnapshot.snapshot_date == day - timedelta(days=1)
+                )
+            )
+            is None
+        )
+        assert (
+            restarted_worker.scalar(
+                select(func.count())
+                .select_from(ArtistMetricSnapshot)
+                .where(ArtistMetricSnapshot.snapshot_date == day)
+            )
+            == 1
+        )
+        growth = draft_next(restarted_worker)
+        assert growth is not None and growth.workflow == GROWTH and growth.draft is not None
+        assert growth.draft["trigger"]["execution"] == "synthetic-execution"
+        evidence = growth.draft["results"][0]["evidence"]
+        assert evidence["artist_id"] == str(artist_id)
+        assert evidence["percentage_change"] == 50
+        assert evidence["absolute_change"] == 50
+        assert evidence["start"]["actual_date"] == (day - timedelta(days=30)).isoformat()
+        assert evidence["start"]["value"] == 100
+        assert evidence["end"]["actual_date"] == day.isoformat()
+        assert evidence["end"]["value"] == 150
+        assert evidence["end"]["snapshot_id"] == result.results[0]["snapshot_id"]
+        version = draft_hash(growth.draft)
+    with Session(workflow_db) as restarted_worker:
+        freshness = draft_next(restarted_worker)
+        assert freshness is not None and freshness.workflow == FRESHNESS
+        assert freshness.draft is not None and freshness.draft["results"][0]["stale"] is False
+        assert draft_next(restarted_worker) is None
+    with Session(workflow_db) as publisher, pytest.raises(ValueError, match="Human approval"):
+        publish(publisher, day, "publisher")
+    with Session(workflow_db) as publisher:
+        publisher.add(
+            DigestPublication(
+                workflow=GROWTH,
+                snapshot_date=day,
+                draft_hash=version,
+                draft={},
+                published_by="unapproved test",
+            )
+        )
+        with pytest.raises(IntegrityError):
+            publisher.commit()
+    with Session(workflow_db) as reviewer:
+        with pytest.raises(ValueError, match="current draft hash"):
+            approve(reviewer, day, "wrong hash", "reviewer")
+        approve(reviewer, day, version, "reviewer")
+    with Session(workflow_db) as publisher:
+        first = publish(publisher, day, "publisher").published_at
+        assert digest_history(publisher)[0]["draft_hash"] == version
+    with Session(workflow_db) as restarted_publisher:
+        assert publish(restarted_publisher, day, "publisher").published_at == first
+        assert restarted_publisher.scalar(select(func.count()).select_from(DigestPublication)) == 1
+        undone = undo(restarted_publisher, day, "publisher")
+        assert undone.undone_at is not None
+        assert digest_history(restarted_publisher) == []
+        assert undone.draft_hash == version
+        assert publish(restarted_publisher, day, "publisher").undone_at == undone.undone_at
+
+
+@pytest.mark.parametrize(
+    ("history_source", "synthetic_marker"), [(None, False), ("demo", True), ("listenbrainz", True)]
+)
+def test_histories_without_eligible_evidence(
+    workflow_db: Engine, history_source: str | None, synthetic_marker: bool
+) -> None:
+    with Session(workflow_db) as session:
+        seed_artist(session, "artist", history_source, synthetic_marker=synthetic_marker)
+        collect(session, SyntheticProvider(), "synthetic-execution")
+        run = draft_next(session)
+        assert run and run.draft
+        result = run.draft["results"][0]
+        assert result["evidence"]["status"] == "insufficient_data"
+        assert result["evidence"]["start"]["snapshot_id"] is None
+        assert result["evidence"]["percentage_change"] is None
+
+
+def test_partial_failure_then_same_day_retry(workflow_db: Engine) -> None:
+    with Session(workflow_db) as session:
+        seed_artist(session, "good")
+        seed_artist(session, "bad")
+        failed = collect(session, SyntheticProvider(fail=True), "synthetic-partial")
+        day = failed.snapshot_date
+        assert failed.failed == 1
+        status = collection_status(session)
+        assert status["last_successful_collection"] is None
+        by_name = {row["artist_name"]: row for row in status["artists"]}
+        assert by_name["Synthetic bad"]["stale"] is True
+        assert by_name["Synthetic bad"]["last_run_error"] == "Synthetic provider outage"
+        assert by_name["Synthetic good"]["stale"] is False
+        assert session.get(WorkflowRun, (GROWTH, day)) is None
+    with Session(workflow_db) as session:
+        provider = SyntheticProvider()
+        recovered = collect(session, provider, "synthetic-retry")
+        assert recovered.failed == 0
+        assert collection_status(session)["last_successful_collection"] is not None
+        assert provider.calls == ["synthetic-bad"]
+        assert session.get(WorkflowRun, (GROWTH, day)) is not None
+        freshness = session.get_one(WorkflowRun, (FRESHNESS, day))
+        assert freshness.trigger_input["execution"] == "synthetic-partial"
+        assert any("error" in result for result in freshness.trigger_input["results"])
+
+
+def test_publication_rejects_a_changed_draft(workflow_db: Engine) -> None:
+    with Session(workflow_db) as session:
+        seed_artist(session, "artist")
+        run = collect(session, SyntheticProvider(), "synthetic-execution")
+        draft = draft_next(session)
+        assert draft and draft.draft
+        approve(session, run.snapshot_date, draft_hash(draft.draft), "reviewer")
+        draft.draft = {**draft.draft, "results": []}
+        session.commit()
+        with pytest.raises(ValueError, match="differs from the approved version"):
+            publish(session, run.snapshot_date, "publisher")
+
+
+def test_postgres_roles_keep_approval_and_publication_separate(workflow_db: Engine) -> None:
+    if workflow_db.dialect.name != "postgresql":
+        pytest.skip("Requires PostgreSQL role enforcement")
+
+    token = uuid.uuid4().hex[:10]
+    role_names = {
+        f"signal_{role}": f"test_{role}_{token}"
+        for role in ("collector", "drafter", "reviewer", "publisher", "api")
+    }
+    grants_file = (
+        Path(__file__).resolve().parents[2] / "infrastructure/cloud-run/workflow-grants.sql"
+    )
+    with workflow_db.connect() as connection:
+        grants = grants_file.read_text().replace(
+            "SCHEMA public", f"SCHEMA {connection.scalar(text('SELECT current_schema()'))}"
+        )
+        for original, temporary in role_names.items():
+            connection.exec_driver_sql(f"CREATE ROLE {temporary}")
+            grants = grants.replace(original, temporary)
+        for statement in grants.split(";"):
+            if statement.strip():
+                connection.exec_driver_sql(statement)
+        connection.commit()
+
+        try:
+            drafter = role_names["signal_drafter"]
+            reviewer = role_names["signal_reviewer"]
+            publisher = role_names["signal_publisher"]
+            for role, forbidden in (
+                (drafter, "DELETE FROM digest_publications"),
+                (drafter, "INSERT INTO digest_approvals DEFAULT VALUES"),
+                (reviewer, "INSERT INTO digest_publications DEFAULT VALUES"),
+                (publisher, "UPDATE workflow_runs SET draft = NULL"),
+            ):
+                with pytest.raises(ProgrammingError, match="permission denied"), connection.begin():
+                    connection.exec_driver_sql(f"SET LOCAL ROLE {role}")
+                    connection.exec_driver_sql(forbidden)
+        finally:
+            for role in role_names.values():
+                connection.exec_driver_sql(f"DROP OWNED BY {role}")
+                connection.exec_driver_sql(f"DROP ROLE {role}")
+            connection.commit()

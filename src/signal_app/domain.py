@@ -81,3 +81,23 @@ class MetricSnapshotRead(BaseModel):
     listen_count: int | None
     listener_count: int | None
     provider_metadata: dict[str, Any]
+
+
+class TrackedArtistRead(BaseModel):
+    artist: ArtistRead
+    status: str
+    real_snapshot_count: int
+    last_real_snapshot: MetricSnapshotRead | None = None
+
+
+class RefreshResultRead(BaseModel):
+    artist_id: str
+    artist_name: str
+    snapshot: MetricSnapshotRead | None = None
+    error: str | None = None
+
+
+class WatchlistRefreshRead(BaseModel):
+    updated: int
+    failed: int
+    results: list[RefreshResultRead]

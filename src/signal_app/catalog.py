@@ -6,7 +6,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from signal_app.domain import NormalizedArtist, NormalizedRelease
-from signal_app.models import Artist, ArtistExternalId, Release, ReleaseExternalId
+from signal_app.models import Artist, ArtistExternalId, ArtistTracking, Release, ReleaseExternalId
 from signal_app.seed import seed_demo_snapshots_for_artist
 
 
@@ -83,6 +83,8 @@ def import_artist(
     include_demo_metrics: bool = False,
 ) -> Artist:
     persisted = upsert_artist(session, artist)
+    if session.get(ArtistTracking, persisted.id) is None:
+        session.add(ArtistTracking(artist_id=persisted.id, status="watched"))
     for release in releases:
         upsert_release(session, release, persisted)
     if include_demo_metrics:

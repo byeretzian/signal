@@ -26,6 +26,8 @@ the agent explains verified tool output. When data is absent, it says so.
 - Route growth questions through a LangGraph workflow and record tool arguments and duration.
 - Use an OpenAI-backed structured planner when configured, with a deterministic offline fallback.
 - Refresh cumulative ListenBrainz listen and unique-listener counts into one daily snapshot.
+- Maintain a manually selected artist watchlist with daily collection status and manual refreshes.
+- Queue a reviewable artist-growth digest and a read-only freshness report after collection.
 - Explore the complete slice in a responsive Next.js interface.
 
 ## Architecture
@@ -113,11 +115,19 @@ still performed only by `calculate_growth`.
 1. `GET /artists/search?q=...` returns MusicBrainz candidates without mutating state.
 2. `POST /artists/import/{musicbrainz_id}` explicitly persists the chosen artist and releases.
 3. `POST /artists/{id}/metrics/refresh` fetches and idempotently stores today's ListenBrainz totals.
-4. `GET /artists/{id}` retrieves the normalized record.
-5. `POST /query` accepts a question, artist ID, metric source, and optional end date.
+4. `GET /watchlist` returns imported artists with real snapshot counts and latest observations.
+5. `POST /metrics/refresh-watchlist` refreshes every watched artist and reports partial failures.
+6. `GET /artists/{id}` retrieves the normalized record.
+7. `POST /query` accepts a question, artist ID, metric source, and optional end date.
 
 ListenBrainz reports cumulative totals, not retroactive daily history. Signal stores the observation
 date and calculates growth only after enough real snapshots have accumulated.
+
+For a scheduler or manual batch collection, run:
+
+```bash
+docker compose run --rm api python -m signal_app.collect_metrics
+```
 
 Example query body:
 
@@ -132,9 +142,18 @@ Example query body:
 The response includes the answer, endpoint snapshots, percentage and absolute change, sources,
 caveats, run ID, and verified tool trace.
 
+## Hosted collection and digests
+
+For daily collection using Neon Free and GitHub Actions, see the
+[GitHub Actions setup](infrastructure/github-actions/README.md).
+
+Cloud Scheduler dispatches the collector at 02:00 UTC. Observations and workflow state
+share Signal's hosted Postgres database. See the [deployment and verification runbook](infrastructure/cloud-run/README.md).
+The watchlist shows the last successful daily run, overdue artists, and the latest collection errors.
+Approved digests are available through `GET /digests`.
+
 ## Roadmap
 
-- Accumulate and schedule provider-reported ListenBrainz snapshots.
 - Add genre/style, label, track, and richer artist-credit models.
 - Add MCP transport adapters over the typed catalog and analytics tools.
 - Add 7/30/90-day acceleration, peer percentiles, anomaly detection, and ranking.

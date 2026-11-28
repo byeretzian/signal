@@ -22,6 +22,7 @@ class GrowthStatus(StrEnum):
 
 class SnapshotValue(BaseModel):
     requested_date: date
+    snapshot_id: uuid.UUID | None = None
     actual_date: date | None
     value: int | None
 
@@ -46,18 +47,22 @@ def _nearest_snapshot(
     source: str,
     tolerance_days: int,
 ) -> ArtistMetricSnapshot | None:
-    candidates = session.scalars(
-        select(ArtistMetricSnapshot).where(
-            ArtistMetricSnapshot.artist_id == artist_id,
-            ArtistMetricSnapshot.source == source,
-            ArtistMetricSnapshot.snapshot_date.between(
-                requested_date.fromordinal(requested_date.toordinal() - tolerance_days),
-                requested_date.fromordinal(requested_date.toordinal() + tolerance_days),
-            ),
+    query = select(ArtistMetricSnapshot).where(
+        ArtistMetricSnapshot.artist_id == artist_id,
+        ArtistMetricSnapshot.source == source,
+        ArtistMetricSnapshot.snapshot_date.between(
+            requested_date.fromordinal(requested_date.toordinal() - tolerance_days),
+            requested_date.fromordinal(requested_date.toordinal() + tolerance_days),
+        ),
+    )
+    if source == "listenbrainz":
+        query = query.where(
+            ArtistMetricSnapshot.provider_metadata["synthetic"].as_boolean().is_not(True)
         )
-    ).all()
     return min(
-        candidates, key=lambda item: abs((item.snapshot_date - requested_date).days), default=None
+        session.scalars(query),
+        key=lambda item: (abs((item.snapshot_date - requested_date).days), item.snapshot_date),
+        default=None,
     )
 
 
@@ -96,11 +101,13 @@ def calculate_growth(
         source=source,
         start=SnapshotValue(
             requested_date=start_date,
+            snapshot_id=start_snapshot.id if start_snapshot else None,
             actual_date=start_snapshot.snapshot_date if start_snapshot else None,
             value=start_value,
         ),
         end=SnapshotValue(
             requested_date=end_date,
+            snapshot_id=end_snapshot.id if end_snapshot else None,
             actual_date=end_snapshot.snapshot_date if end_snapshot else None,
             value=end_value,
         ),
