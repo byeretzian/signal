@@ -11,7 +11,7 @@ from signal_app.api import app, get_listenbrainz_provider
 from signal_app.config import Settings, get_settings
 from signal_app.db import get_session
 from signal_app.domain import ArtistListeningMetrics
-from signal_app.models import Artist, ArtistExternalId, ArtistMetricSnapshot
+from signal_app.models import Artist, ArtistExternalId, ArtistMetricSnapshot, ArtistTracking
 
 
 class FakeListenBrainzProvider:
@@ -121,5 +121,39 @@ def test_refresh_metrics_endpoint_persists_real_source_idempotently(session: Ses
             )
         ).all()
         assert len(snapshots) == 1
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_watchlist_lists_refreshes_and_removes_artists(session: Session) -> None:
+    artist = Artist(name="Overmono")
+    artist.external_ids.append(
+        ArtistExternalId(provider="musicbrainz", external_id="overmono-mbid")
+    )
+    artist.tracking = ArtistTracking(status="watched")
+    session.add(artist)
+    session.commit()
+
+    def override_session() -> Iterator[Session]:
+        yield session
+
+    app.dependency_overrides[get_session] = override_session
+    app.dependency_overrides[get_listenbrainz_provider] = FakeListenBrainzProvider
+    try:
+        with TestClient(app) as client:
+            before = client.get("/watchlist")
+            refreshed = client.post("/metrics/refresh-watchlist")
+            after = client.get("/watchlist")
+            removed = client.delete(f"/watchlist/{artist.id}")
+            final = client.get("/watchlist")
+        assert before.status_code == 200
+        assert before.json()[0]["real_snapshot_count"] == 0
+        assert refreshed.status_code == 200
+        assert refreshed.json()["updated"] == 1
+        assert refreshed.json()["failed"] == 0
+        assert after.json()[0]["real_snapshot_count"] == 1
+        assert after.json()[0]["last_real_snapshot"]["listen_count"] == 25_000
+        assert removed.status_code == 204
+        assert final.json() == []
     finally:
         app.dependency_overrides.clear()

@@ -1,0 +1,45 @@
+name: Daily Signal collection
+
+on:
+  schedule:
+    - cron: "17 2 * * *" # UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: signal-daily-collection
+  cancel-in-progress: false
+
+jobs:
+  collect-and-draft:
+    if: github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install .
+      - name: Collect ListenBrainz snapshots
+        id: collect
+        env:
+          DATABASE_URL: ${{ secrets.SIGNAL_COLLECTOR_DATABASE_URL }}
+          LISTENBRAINZ_USER_AGENT: ${{ vars.SIGNAL_LISTENBRAINZ_USER_AGENT }}
+          SIGNAL_COLLECTION_TRIGGER: github-actions:${{ github.run_id }}:${{ github.run_attempt }}
+        run: |
+          : "${DATABASE_URL:?Set SIGNAL_COLLECTOR_DATABASE_URL}"
+          : "${LISTENBRAINZ_USER_AGENT:?Set SIGNAL_LISTENBRAINZ_USER_AGENT}"
+          python -m signal_app.collect_metrics --summary-only
+      - name: Draft queued digests and freshness reports
+        if: ${{ !cancelled() && (steps.collect.outcome == 'success' || steps.collect.outcome == 'failure') }}
+        env:
+          DATABASE_URL: ${{ secrets.SIGNAL_DRAFTER_DATABASE_URL }}
+        run: |
+          : "${DATABASE_URL:?Set SIGNAL_DRAFTER_DATABASE_URL}"
+          python -m signal_app.workflows >/dev/null

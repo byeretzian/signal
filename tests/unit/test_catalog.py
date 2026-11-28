@@ -7,7 +7,7 @@ from sqlalchemy.orm import Session
 
 from signal_app.catalog import import_artist
 from signal_app.domain import NormalizedArtist, NormalizedRelease
-from signal_app.models import Artist, ArtistMetricSnapshot, Release
+from signal_app.models import Artist, ArtistMetricSnapshot, ArtistTracking, Release
 
 
 def test_import_artist_is_idempotent_and_demo_metrics_are_opt_in(session: Session) -> None:
@@ -29,6 +29,7 @@ def test_import_artist_is_idempotent_and_demo_metrics_are_opt_in(session: Sessio
     assert first.id == second.id
     assert session.scalar(select(func.count()).select_from(Artist)) == 1
     assert session.scalar(select(func.count()).select_from(Release)) == 1
+    assert session.scalar(select(func.count()).select_from(ArtistTracking)) == 1
     assert session.scalar(select(func.count()).select_from(ArtistMetricSnapshot)) == 0
 
     import_artist(

@@ -90,7 +90,7 @@ class AgentState(TypedDict, total=False):
     caveats: list[str]
 
 
-def _format_answer(artist_name: str, growth: GrowthResult) -> str:
+def format_growth_answer(artist_name: str, growth: GrowthResult) -> str:
     if growth.percentage_change is not None:
         direction = "grown" if growth.percentage_change >= 0 else "declined"
         return (
@@ -157,7 +157,7 @@ class GrowthAgent:
                 raise
 
         def present(state: AgentState) -> AgentState:
-            return {"answer": _format_answer(state["artist_name"], state["growth"])}
+            return {"answer": format_growth_answer(state["artist_name"], state["growth"])}
 
         def unsupported(state: AgentState) -> AgentState:
             del state

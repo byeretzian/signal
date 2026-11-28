@@ -12,6 +12,7 @@ from sqlalchemy import (
     DateTime,
     Float,
     ForeignKey,
+    ForeignKeyConstraint,
     Index,
     Integer,
     String,
@@ -48,6 +49,9 @@ class Artist(Base):
     )
     snapshots: Mapped[list[ArtistMetricSnapshot]] = relationship(
         back_populates="artist", cascade="all, delete-orphan"
+    )
+    tracking: Mapped[ArtistTracking | None] = relationship(
+        back_populates="artist", cascade="all, delete-orphan", uselist=False
     )
 
 
@@ -144,3 +148,78 @@ class ArtistMetricSnapshot(Base):
     provider_metadata: Mapped[dict[str, Any]] = mapped_column("metadata", JSON, default=dict)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
     artist: Mapped[Artist] = relationship(back_populates="snapshots")
+
+
+class ArtistTracking(Base):
+    __tablename__ = "artist_tracking"
+
+    artist_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("artists.id", ondelete="CASCADE"), primary_key=True
+    )
+    status: Mapped[str] = mapped_column(String(30), default="watched")
+    refresh_interval_hours: Mapped[int] = mapped_column(Integer, default=24)
+    last_refreshed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    artist: Mapped[Artist] = relationship(back_populates="tracking")
+
+
+class CollectionRun(Base):
+    __tablename__ = "collection_runs"
+
+    snapshot_date: Mapped[date] = mapped_column(Date, primary_key=True)
+    trigger: Mapped[str] = mapped_column(String(255))
+    completed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    results: Mapped[list[dict[str, Any]]] = mapped_column(JSON)
+    failed: Mapped[int] = mapped_column(Integer)
+
+
+class WorkflowRun(Base):
+    __tablename__ = "workflow_runs"
+
+    workflow: Mapped[str] = mapped_column(String(50), primary_key=True)
+    snapshot_date: Mapped[date] = mapped_column(
+        ForeignKey("collection_runs.snapshot_date"), primary_key=True
+    )
+    queued_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    trigger_input: Mapped[dict[str, Any]] = mapped_column(JSON)
+    drafted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    draft: Mapped[dict[str, Any] | None] = mapped_column(JSON(none_as_null=True))
+
+
+class DigestApproval(Base):
+    __tablename__ = "digest_approvals"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["workflow", "snapshot_date"], ["workflow_runs.workflow", "workflow_runs.snapshot_date"]
+        ),
+        CheckConstraint("workflow = 'artist-growth'", name="ck_approval_growth_workflow"),
+        UniqueConstraint("workflow", "snapshot_date", "draft_hash", name="uq_approval_version"),
+    )
+
+    workflow: Mapped[str] = mapped_column(String(50), primary_key=True)
+    snapshot_date: Mapped[date] = mapped_column(Date, primary_key=True)
+    draft_hash: Mapped[str] = mapped_column(String(64))
+    approved_by: Mapped[str] = mapped_column(String(255))
+    approved_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class DigestPublication(Base):
+    __tablename__ = "digest_publications"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["workflow", "snapshot_date", "draft_hash"],
+            [
+                "digest_approvals.workflow",
+                "digest_approvals.snapshot_date",
+                "digest_approvals.draft_hash",
+            ],
+        ),
+    )
+    workflow: Mapped[str] = mapped_column(String(50), primary_key=True)
+    snapshot_date: Mapped[date] = mapped_column(Date, primary_key=True)
+    draft_hash: Mapped[str] = mapped_column(String(64))
+    draft: Mapped[dict[str, Any]] = mapped_column(JSON)
+    published_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    published_by: Mapped[str] = mapped_column(String(255))
+    undone_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    undone_by: Mapped[str | None] = mapped_column(String(255))

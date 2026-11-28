@@ -4,15 +4,15 @@ import time
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from datetime import date
+from datetime import date, timedelta
 from functools import lru_cache
 from typing import Annotated
 
 import structlog
-from fastapi import Depends, FastAPI, HTTPException, Query, Request
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response, status
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
-from sqlalchemy import text
+from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
 from signal_app.agent import (
@@ -24,13 +24,29 @@ from signal_app.agent import (
 from signal_app.catalog import ArtistNotFoundError, get_artist, import_artist
 from signal_app.config import Settings, get_settings
 from signal_app.db import get_session
-from signal_app.domain import ArtistRead, MetricSnapshotRead, NormalizedArtist, ReleaseRead
+from signal_app.domain import (
+    ArtistRead,
+    MetricSnapshotRead,
+    NormalizedArtist,
+    RefreshResultRead,
+    ReleaseRead,
+    TrackedArtistRead,
+    WatchlistRefreshRead,
+)
 from signal_app.ingestion import MissingArtistExternalIdError, refresh_artist_metrics
 from signal_app.logging import configure_logging
-from signal_app.models import Artist, ArtistMetricSnapshot, Release
+from signal_app.models import (
+    Artist,
+    ArtistMetricSnapshot,
+    CollectionRun,
+    DigestPublication,
+    Release,
+    utc_now,
+)
 from signal_app.providers.errors import ProviderError
 from signal_app.providers.listenbrainz import ListenBrainzProvider
 from signal_app.providers.musicbrainz import MusicBrainzProvider
+from signal_app.tracking import list_tracked_artists, track_artist, untrack_artist
 
 logger = structlog.get_logger(__name__)
 
@@ -48,7 +64,7 @@ class ImportedArtistResponse(BaseModel):
 class QueryRequest(BaseModel):
     question: str = Field(min_length=3, max_length=1_000)
     artist_id: uuid.UUID
-    end_date: date = Field(default_factory=date.today)
+    end_date: date = Field(default_factory=lambda: utc_now().date())
     source: str = Field(default="demo", min_length=1, max_length=50)
 
 
@@ -83,6 +99,23 @@ def snapshot_to_read(snapshot: ArtistMetricSnapshot) -> MetricSnapshotRead:
         listen_count=snapshot.listen_count,
         listener_count=snapshot.listener_count,
         provider_metadata=snapshot.provider_metadata,
+    )
+
+
+def tracked_artist_to_read(artist: Artist) -> TrackedArtistRead:
+    real_snapshots = sorted(
+        (
+            snapshot
+            for snapshot in artist.snapshots
+            if snapshot.source == "listenbrainz" and not snapshot.provider_metadata.get("synthetic")
+        ),
+        key=lambda snapshot: snapshot.snapshot_date,
+    )
+    return TrackedArtistRead(
+        artist=artist_to_read(artist),
+        status=artist.tracking.status if artist.tracking else "watched",
+        real_snapshot_count=len(real_snapshots),
+        last_real_snapshot=(snapshot_to_read(real_snapshots[-1]) if real_snapshots else None),
     )
 
 
@@ -123,7 +156,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=list(get_settings().cors_origins),
     allow_credentials=False,
-    allow_methods=["GET", "POST"],
+    allow_methods=["GET", "POST", "DELETE"],
     allow_headers=["*"],
 )
 
@@ -209,6 +242,93 @@ def read_artist_releases(
     return [release_to_read(release) for release in artist.releases]
 
 
+@app.get("/watchlist", response_model=list[TrackedArtistRead])
+def read_watchlist(session: Annotated[Session, Depends(get_session)]) -> list[TrackedArtistRead]:
+    return [tracked_artist_to_read(artist) for artist in list_tracked_artists(session)]
+
+
+@app.get("/digests")
+def digest_history(session: Annotated[Session, Depends(get_session)]) -> list[dict[str, object]]:
+    publications = session.scalars(
+        select(DigestPublication)
+        .where(DigestPublication.undone_at.is_(None))
+        .order_by(DigestPublication.snapshot_date.desc())
+        .limit(30)
+    )
+    return [
+        {
+            "snapshot_date": publication.snapshot_date,
+            "published_at": publication.published_at,
+            "draft_hash": publication.draft_hash,
+            "digest": publication.draft,
+        }
+        for publication in publications
+    ]
+
+
+@app.get("/metrics/collection-status")
+def collection_status(session: Annotated[Session, Depends(get_session)]) -> dict[str, object]:
+    latest = session.scalar(
+        select(CollectionRun).order_by(CollectionRun.snapshot_date.desc()).limit(1)
+    )
+    successful = session.scalar(
+        select(CollectionRun.completed_at)
+        .where(CollectionRun.failed == 0)
+        .order_by(CollectionRun.snapshot_date.desc())
+        .limit(1)
+    )
+    failures = {
+        result["artist_id"]: result["error"]
+        for result in (latest.results if latest else [])
+        if "error" in result
+    }
+    # Both hosted schedules run shortly after 02:00 UTC. Allow until 03:00 for retries.
+    now = utc_now()
+    expected_day = (now - timedelta(hours=3)).date()
+    artists = [tracked_artist_to_read(artist) for artist in list_tracked_artists(session)]
+    return {
+        "last_successful_collection": successful,
+        "latest_collection_date": latest.snapshot_date if latest else None,
+        "expected_snapshot_date": expected_day,
+        "artists": [
+            {
+                "artist_id": artist.artist.id,
+                "artist_name": artist.artist.name,
+                "last_snapshot_date": (
+                    artist.last_real_snapshot.snapshot_date if artist.last_real_snapshot else None
+                ),
+                "stale": (
+                    artist.last_real_snapshot is None
+                    or artist.last_real_snapshot.snapshot_date < expected_day
+                ),
+                "last_run_error": failures.get(str(artist.artist.id)),
+            }
+            for artist in artists
+        ],
+    }
+
+
+@app.post("/watchlist/{artist_id}", response_model=TrackedArtistRead)
+def add_artist_to_watchlist(
+    artist_id: uuid.UUID, session: Annotated[Session, Depends(get_session)]
+) -> TrackedArtistRead:
+    try:
+        artist = get_artist(session, artist_id)
+    except ArtistNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Artist not found") from exc
+    track_artist(session, artist)
+    return tracked_artist_to_read(get_artist(session, artist_id))
+
+
+@app.delete("/watchlist/{artist_id}", status_code=status.HTTP_204_NO_CONTENT)
+def remove_artist_from_watchlist(
+    artist_id: uuid.UUID, session: Annotated[Session, Depends(get_session)]
+) -> Response:
+    if not untrack_artist(session, artist_id):
+        raise HTTPException(status_code=404, detail="Artist is not on the watchlist")
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
 @app.post("/artists/{artist_id}/metrics/refresh", response_model=MetricSnapshotRead)
 def refresh_artist_listening_metrics(
     artist_id: uuid.UUID,
@@ -225,6 +345,31 @@ def refresh_artist_listening_metrics(
     except ProviderError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
     return snapshot_to_read(snapshot)
+
+
+@app.post("/metrics/refresh-watchlist", response_model=WatchlistRefreshRead)
+def refresh_watchlist_metrics(
+    session: Annotated[Session, Depends(get_session)],
+    provider: Annotated[ListenBrainzProvider, Depends(get_listenbrainz_provider)],
+) -> WatchlistRefreshRead:
+    results: list[RefreshResultRead] = []
+    for artist in list_tracked_artists(session):
+        try:
+            snapshot = refresh_artist_metrics(session, artist=artist, provider=provider)
+            results.append(
+                RefreshResultRead(
+                    artist_id=str(artist.id),
+                    artist_name=artist.name,
+                    snapshot=snapshot_to_read(snapshot),
+                )
+            )
+        except (MissingArtistExternalIdError, ProviderError) as exc:
+            session.rollback()
+            results.append(
+                RefreshResultRead(artist_id=str(artist.id), artist_name=artist.name, error=str(exc))
+            )
+    failed = sum(result.error is not None for result in results)
+    return WatchlistRefreshRead(updated=len(results) - failed, failed=failed, results=results)
 
 
 @app.post("/query", response_model=QueryResponse)

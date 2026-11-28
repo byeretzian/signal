@@ -7,6 +7,7 @@ normalized around artists, releases, credits, external identities, and snapshots
 artists 1 ── * artist_external_ids
    │
    ├── 1 ── * artist_metric_snapshots
+   ├── 1 ── 0..1 artist_tracking
    │
    └── * ── * releases (through release_artists)
                   │
@@ -50,6 +51,13 @@ count, provider popularity, and release activity.
 `(artist_id, snapshot_date, source)` is unique and `(artist_id, snapshot_date)` is indexed for time
 range access.
 
+### `artist_tracking`
+
+One optional watchlist record per artist. The row stores tracking status, refresh cadence, and the
+last successful refresh time without conflating user intent with the canonical artist catalog.
+Importing a MusicBrainz artist adds it to the watchlist idempotently. The migration backfills
+existing MusicBrainz artists so locally collected snapshots remain visible after upgrading.
+
 ## Metric provenance
 
 The `source` value is mandatory. `demo` identifies synthetic values and is opt-in. Milestone 2 uses
@@ -68,3 +76,14 @@ percentage_change = ((end_value - start_value) / start_value) * 100
 The function returns the actual snapshots used, which may differ by no more than three days from a
 requested endpoint. Missing endpoints yield `insufficient_data`. A zero start yields an absolute
 change and `undefined_percentage`; Signal never substitutes an arbitrary denominator.
+
+
+## Daily collection and workflow records
+
+- `collection_runs` stores the latest attempt for each UTC observation date, including the
+  execution identifier, completion time, and per-artist snapshot IDs or errors.
+- `workflow_runs` uses the workflow name and UTC date as its key. It retains the triggering
+  collection inputs, draft and evidence, tool timings, and model and prompt metadata.
+- `digest_approvals` records the reviewed draft hash, reviewer identity, and time.
+- `digest_publications` retains the exact approved payload and publish and undo timestamps
+  and actors. Its foreign key requires the matching approval version.

@@ -1,6 +1,6 @@
 "use client";
 
-import { FormEvent, useState } from "react";
+import { FormEvent, useEffect, useState } from "react";
 
 const API_BASE = process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:8000";
 
@@ -17,6 +17,27 @@ type PersistedArtist = {
   name: string;
   country: string | null;
   external_ids: Record<string, string>;
+};
+
+type MetricSnapshot = {
+  id: string;
+  artist_id: string;
+  snapshot_date: string;
+  source: string;
+  listen_count: number | null;
+  listener_count: number | null;
+};
+
+type TrackedArtist = {
+  artist: PersistedArtist;
+  status: string;
+  real_snapshot_count: number;
+  last_real_snapshot: MetricSnapshot | null;
+};
+
+type CollectionStatus = {
+  last_successful_collection: string | null;
+  artists: Array<{ artist_id: string; stale: boolean; last_run_error: string | null }>;
 };
 
 type QueryResult = {
@@ -41,17 +62,47 @@ async function api<T>(path: string, init?: RequestInit): Promise<T> {
     const body = (await response.json().catch(() => ({}))) as { detail?: string };
     throw new Error(body.detail ?? `Request failed with status ${response.status}`);
   }
+  if (response.status === 204) return undefined as T;
   return response.json() as Promise<T>;
 }
 
 export default function Home() {
   const [search, setSearch] = useState("");
   const [candidates, setCandidates] = useState<SearchArtist[]>([]);
+  const [collectionStatus, setCollectionStatus] = useState<CollectionStatus | null>(null);
+  const [watchlist, setWatchlist] = useState<TrackedArtist[]>([]);
   const [artist, setArtist] = useState<PersistedArtist | null>(null);
   const [question, setQuestion] = useState("How much has this artist grown over the last 30 days?");
+  const [source, setSource] = useState<"listenbrainz" | "demo">("listenbrainz");
   const [result, setResult] = useState<QueryResult | null>(null);
-  const [busy, setBusy] = useState<"search" | "import" | "query" | null>(null);
+  const [busy, setBusy] = useState<"search" | "import" | "query" | "refresh" | "refresh-all" | "remove" | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  async function loadWatchlist() {
+    const [items, collection] = await Promise.all([
+      api<TrackedArtist[]>("/watchlist"),
+      api<CollectionStatus>("/metrics/collection-status").catch(() => null),
+    ]);
+    setWatchlist(items);
+    setCollectionStatus(collection);
+  }
+
+  useEffect(() => {
+    let cancelled = false;
+    void api<TrackedArtist[]>("/watchlist").then(
+      (items) => { if (!cancelled) setWatchlist(items); },
+      (caught: unknown) => {
+        if (!cancelled) {
+          setError(caught instanceof Error ? caught.message : "Could not load the watchlist");
+        }
+      },
+    );
+    void api<CollectionStatus>("/metrics/collection-status").then(
+      (collection) => { if (!cancelled) setCollectionStatus(collection); },
+      () => { if (!cancelled) setCollectionStatus(null); },
+    );
+    return () => { cancelled = true; };
+  }, []);
 
   async function submitSearch(event: FormEvent) {
     event.preventDefault();
@@ -77,8 +128,53 @@ export default function Home() {
       setArtist(imported.artist);
       setCandidates([]);
       setResult(null);
+      await loadWatchlist();
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : "Import failed");
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function refreshArtist(target: PersistedArtist) {
+    setError(null);
+    setBusy("refresh");
+    try {
+      await api<MetricSnapshot>(`/artists/${target.id}/metrics/refresh`, { method: "POST" });
+      setArtist(target);
+      await loadWatchlist();
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "Metric refresh failed");
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function refreshAll() {
+    setError(null);
+    setBusy("refresh-all");
+    try {
+      const response = await api<{ updated: number; failed: number }>("/metrics/refresh-watchlist", {
+        method: "POST",
+      });
+      await loadWatchlist();
+      if (response.failed > 0) setError(`${response.failed} artist refreshes failed; ${response.updated} succeeded.`);
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "Watchlist refresh failed");
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function removeFromWatchlist(target: PersistedArtist) {
+    setError(null);
+    setBusy("remove");
+    try {
+      await api<void>(`/watchlist/${target.id}`, { method: "DELETE" });
+      if (artist?.id === target.id) setArtist(null);
+      await loadWatchlist();
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "Could not remove artist");
     } finally {
       setBusy(null);
     }
@@ -97,7 +193,7 @@ export default function Home() {
         await api<QueryResult>("/query", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ question, artist_id: artist.id, source: "demo" }),
+          body: JSON.stringify({ question, artist_id: artist.id, source }),
         }),
       );
     } catch (caught) {
@@ -114,7 +210,7 @@ export default function Home() {
           <span className="mark" aria-hidden="true"><i /><i /><i /><i /></span>
           SIGNAL
         </a>
-        <span className="edition">MUSIC INTELLIGENCE / M1</span>
+        <span className="edition">MUSIC INTELLIGENCE / M2</span>
       </header>
 
       <section className="hero" id="top">
@@ -165,6 +261,44 @@ export default function Home() {
           </div>
         )}
 
+        <div className="watchlist-head">
+          <div>
+            <small>Real-data watchlist</small>
+            <strong>{watchlist.length} artists</strong>
+            <small>
+              {collectionStatus?.last_successful_collection
+                ? `Last successful daily run ${new Date(collectionStatus.last_successful_collection).toISOString().slice(0, 16).replace("T", " ")} UTC`
+                : collectionStatus ? "Awaiting first successful daily run" : "Daily collection status unavailable"}
+            </small>
+          </div>
+          <button type="button" disabled={busy !== null || watchlist.length === 0} onClick={refreshAll}>
+            {busy === "refresh-all" ? "Refreshing…" : "Refresh all"}
+          </button>
+        </div>
+
+        {watchlist.length > 0 && (
+          <div className="watchlist">
+            {watchlist.map((item) => {
+              const collection = collectionStatus?.artists.find(({ artist_id }) => artist_id === item.artist.id);
+              return (
+              <article className={artist?.id === item.artist.id ? "active" : ""} key={item.artist.id}>
+                <button className="watchlist-select" type="button" onClick={() => { setArtist(item.artist); setResult(null); }}>
+                  <strong>{item.artist.name}</strong>
+                  <span>{item.real_snapshot_count} real snapshot{item.real_snapshot_count === 1 ? "" : "s"}</span>
+                  <small>{item.last_real_snapshot ? `Last collected ${item.last_real_snapshot.snapshot_date}` : "Not collected yet"}</small>
+                  {collection?.stale && <small>Collection overdue</small>}
+                  {collection?.last_run_error && <small>Daily refresh failed · {collection.last_run_error}</small>}
+                </button>
+                <div className="watchlist-actions">
+                  <button type="button" disabled={busy !== null} onClick={() => refreshArtist(item.artist)}>Refresh</button>
+                  <button type="button" disabled={busy !== null} onClick={() => removeFromWatchlist(item.artist)}>Remove</button>
+                </div>
+              </article>
+              );
+            })}
+          </div>
+        )}
+
         <div className="rule" />
 
         <div className="step">
@@ -175,6 +309,13 @@ export default function Home() {
           </div>
         </div>
         <form className="query-form" onSubmit={askSignal}>
+          <label className="source-select">
+            Metric source
+            <select value={source} onChange={(event) => setSource(event.target.value as "listenbrainz" | "demo")}>
+              <option value="listenbrainz">ListenBrainz · real community data</option>
+              <option value="demo">Demo · synthetic history</option>
+            </select>
+          </label>
           <textarea
             value={question}
             onChange={(event) => setQuestion(event.target.value)}
