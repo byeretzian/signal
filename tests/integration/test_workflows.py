@@ -264,6 +264,14 @@ def test_postgres_roles_keep_approval_and_publication_separate(workflow_db: Engi
         connection.commit()
 
         try:
+            with Session(workflow_db) as session:
+                seed_artist(session, "roles")
+            with connection.begin(), Session(bind=connection) as session:
+                collector = role_names["signal_collector"]
+                connection.exec_driver_sql(f"SET LOCAL ROLE {collector}")
+                collection = collect(session, SyntheticProvider(), "synthetic-restricted-collector")
+                assert collection.failed == 0
+
             drafter = role_names["signal_drafter"]
             reviewer = role_names["signal_reviewer"]
             publisher = role_names["signal_publisher"]

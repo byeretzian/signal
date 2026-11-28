@@ -11,7 +11,7 @@ from typing import Any
 
 from openai import OpenAIError
 from pydantic import BaseModel
-from sqlalchemy import func, select
+from sqlalchemy import func, insert, select
 from sqlalchemy.orm import Session
 
 from signal_app.agent import format_growth_answer
@@ -106,8 +106,9 @@ def queue_workflows(session: Session, collection: CollectionRun) -> None:
             continue
         key = (name, collection.snapshot_date)
         if session.get(WorkflowRun, key) is None:
-            session.add(
-                WorkflowRun(
+            # The collector can populate queue inputs. Draft columns belong to the drafter.
+            session.execute(
+                insert(WorkflowRun).values(
                     workflow=name,
                     snapshot_date=collection.snapshot_date,
                     trigger_input={"execution": collection.trigger, "results": collection.results},
