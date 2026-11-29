@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Signal · Artist watchlist</title>
+<meta name="description" content="Explore real ListenBrainz observations, listener growth, and reviewed artist digests from Signal.">
+<style>{{ css|safe }}</style>
+</head><body><main>
+<header><a class="brand" href="./">◒ Signal</a><a href="https://github.com/byeretzian/signal">Source on GitHub ↗</a></header>
+<h1>Artist watchlist</h1>
+<p class="intro">How is each artist’s audience changing? Signal records daily ListenBrainz totals and compares unique listeners across a 30-day window.</p>
+<div class="summary"><strong>{{ rows|length }} tracked artists</strong><span>Last successful collection · {{ last_success.strftime('%d %b %Y, %H:%M UTC') if last_success else 'Awaiting collection' }}</span></div>
+<div class="scroll" role="region" aria-label="Artist observations" tabindex="0"><table>
+<thead><tr><th>Artist</th><th>Unique listeners</th><th>Total listens</th><th>30-day listener growth</th><th>Observed (UTC)</th></tr></thead><tbody>
+{% for name, snapshot, growth in rows %}
+<tr><th scope="row">{{ name }}</th>
+<td>{{ '{:,}'.format(snapshot.listener_count) if snapshot and snapshot.listener_count is not none else '—' }}</td>
+<td>{{ '{:,}'.format(snapshot.listen_count) if snapshot and snapshot.listen_count is not none else '—' }}</td>
+<td>{% if growth and growth.percentage_change is not none %}<strong>{{ '%+.2f%%'|format(growth.percentage_change) }}</strong><small>{{ growth.start.actual_date }} ({{ growth.start.value }}) → {{ growth.end.actual_date }} ({{ growth.end.value }})</small>{% elif growth and growth.status == 'undefined_percentage' %}Zero starting listeners{% else %}Insufficient history{% endif %}</td>
+<td>{{ snapshot.snapshot_date if snapshot else 'Awaiting observation' }}</td></tr>
+{% else %}<tr><td colspan="5">No artists are currently tracked.</td></tr>{% endfor %}
+</tbody></table></div>
+<p class="note">Counts are cumulative within ListenBrainz. Growth requires real observations on both dates, exactly 30 days apart.</p>
+<section><h2>Published digests</h2>
+{% for day, digest in published %}<details><summary>{{ day }} · Artist growth</summary><ul>{% for row in digest.results %}<li>{{ row.answer }}</li>{% endfor %}</ul></details>
+{% else %}<p>Reviewed growth digests will appear here after publication.</p>{% endfor %}</section>
+{% if failures %}<section><h2>Workflow failures</h2><ul>{% for f in failures %}<li>{{ f.workflow }} · {{ f.snapshot_date }} · {{ f.failure_count }} failed attempts ({{ f.last_error }}). {% if f.next_retry_at %}Retry eligible {{ f.next_retry_at.strftime('%Y-%m-%d %H:%M UTC') }}.{% else %}Automatic retries exhausted.{% endif %}</li>{% endfor %}</ul></section>{% endif %}
+<footer><span>Updated {{ generated.strftime('%d %b %Y, %H:%M UTC') }}</span><span>Data from <a href="https://listenbrainz.org/">ListenBrainz</a> and <a href="https://musicbrainz.org/">MusicBrainz</a></span></footer>
+</main></body></html>
