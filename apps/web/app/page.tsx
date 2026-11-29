@@ -53,6 +53,7 @@ type QueryResult = {
     status: string;
   } | null;
   tools: Array<{ tool: string; duration_ms: number; success: boolean }>;
+  source_urls?: string[];
   caveats: string[];
 };
 
@@ -72,6 +73,7 @@ export default function Home() {
   const [collectionStatus, setCollectionStatus] = useState<CollectionStatus | null>(null);
   const [watchlist, setWatchlist] = useState<TrackedArtist[]>([]);
   const [artist, setArtist] = useState<PersistedArtist | null>(null);
+  const [preview, setPreview] = useState<SearchArtist | null>(null);
   const [question, setQuestion] = useState("How much has this artist grown over the last 30 days?");
   const [source, setSource] = useState<"listenbrainz" | "demo">("listenbrainz");
   const [result, setResult] = useState<QueryResult | null>(null);
@@ -117,15 +119,26 @@ export default function Home() {
     }
   }
 
-  async function selectArtist(candidate: SearchArtist) {
+  function selectArtist(candidate: SearchArtist) {
+    const tracked = watchlist.find((item) => item.artist.external_ids.musicbrainz === candidate.external_id);
+    setArtist(tracked?.artist ?? null);
+    setPreview(tracked ? null : candidate);
+    setCandidates([]);
+    setResult(null);
+    setError(null);
+    setSource("listenbrainz");
+  }
+
+  async function addToWatchlist(candidate: SearchArtist) {
     setError(null);
     setBusy("import");
     try {
       const imported = await api<{ artist: PersistedArtist }>(
-        `/artists/import/${candidate.external_id}?include_demo_metrics=true`,
+        `/artists/import/${candidate.external_id}?include_demo_metrics=${source === "demo"}`,
         { method: "POST" },
       );
       setArtist(imported.artist);
+      setPreview(null);
       setCandidates([]);
       setResult(null);
       await loadWatchlist();
@@ -142,6 +155,7 @@ export default function Home() {
     try {
       await api<MetricSnapshot>(`/artists/${target.id}/metrics/refresh`, { method: "POST" });
       setArtist(target);
+      setPreview(null);
       await loadWatchlist();
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : "Metric refresh failed");
@@ -182,7 +196,7 @@ export default function Home() {
 
   async function askSignal(event: FormEvent) {
     event.preventDefault();
-    if (!artist) {
+    if (!artist && !preview) {
       setError("Search for and select an artist first.");
       return;
     }
@@ -193,7 +207,11 @@ export default function Home() {
         await api<QueryResult>("/query", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ question, artist_id: artist.id, source }),
+          body: JSON.stringify({
+            question,
+            ...(artist ? { artist_id: artist.id } : { musicbrainz_id: preview?.external_id }),
+            source,
+          }),
         }),
       );
     } catch (caught) {
@@ -261,6 +279,15 @@ export default function Home() {
           </div>
         )}
 
+        {preview && (
+          <div className="selected">
+            <span><small>Selected artist</small><strong>{preview.name}</strong></span>
+            <button type="button" disabled={busy !== null} onClick={() => addToWatchlist(preview)}>
+              {busy === "import" ? "Adding…" : "Add to watchlist"}
+            </button>
+          </div>
+        )}
+
         <div className="watchlist-head">
           <div>
             <small>Real-data watchlist</small>
@@ -282,7 +309,7 @@ export default function Home() {
               const collection = collectionStatus?.artists.find(({ artist_id }) => artist_id === item.artist.id);
               return (
               <article className={artist?.id === item.artist.id ? "active" : ""} key={item.artist.id}>
-                <button className="watchlist-select" type="button" onClick={() => { setArtist(item.artist); setResult(null); }}>
+                <button className="watchlist-select" type="button" onClick={() => { setArtist(item.artist); setPreview(null); setResult(null); }}>
                   <strong>{item.artist.name}</strong>
                   <span>{item.real_snapshot_count} real snapshot{item.real_snapshot_count === 1 ? "" : "s"}</span>
                   <small>{item.last_real_snapshot ? `Last collected ${item.last_real_snapshot.snapshot_date}` : "Not collected yet"}</small>
@@ -305,12 +332,12 @@ export default function Home() {
           <span>02</span>
           <div>
             <h2>Ask Signal</h2>
-            <p>The agent selects a verified analytics tool; arithmetic stays deterministic.</p>
+            <p>Ask about an artist’s releases, current ListenBrainz totals, or growth over time.</p>
           </div>
         </div>
         <form className="query-form" onSubmit={askSignal}>
           <label className="source-select">
-            Metric source
+            Growth data source
             <select value={source} onChange={(event) => setSource(event.target.value as "listenbrainz" | "demo")}>
               <option value="listenbrainz">ListenBrainz · real community data</option>
               <option value="demo">Demo · synthetic history</option>
@@ -323,7 +350,7 @@ export default function Home() {
             rows={3}
             required
           />
-          <button disabled={busy !== null || !artist}>
+          <button disabled={busy !== null || (!artist && !preview)}>
             {busy === "query" ? "Investigating…" : "Ask Signal"}<span>→</span>
           </button>
         </form>
@@ -345,6 +372,11 @@ export default function Home() {
               <span>Analysis details</span>
               {result.tools.map((tool) => <code key={tool.tool}>✓ {tool.tool} · {tool.duration_ms}ms</code>)}
             </div>
+            {result.source_urls?.map((url) => (
+              <p className="caveat" key={url}>
+                <a href={url}>{new URL(url).hostname}</a>
+              </p>
+            ))}
             {result.caveats.map((caveat) => <p className="caveat" key={caveat}>Note: {caveat}</p>)}
           </article>
         )}

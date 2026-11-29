@@ -142,6 +142,16 @@ Example query body:
 The response includes the answer, endpoint snapshots, percentage and absolute change, sources,
 caveats, run ID, and verified tool trace.
 
+## Explore an artist
+
+Search for an artist and select a MusicBrainz result. Ask about their profile, catalog
+releases, or current ListenBrainz totals without changing the watchlist. Select
+**Add to watchlist** to collect daily snapshots for growth questions.
+
+The `POST /query` endpoint accepts either a Signal `artist_id` or a `musicbrainz_id`.
+A MusicBrainz ID uses real ListenBrainz history by default when Signal has matching
+snapshots.
+
 ## Hosted collection and digests
 
 For daily collection using Neon Free and GitHub Actions, see the

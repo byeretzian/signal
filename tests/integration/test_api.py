@@ -7,10 +7,10 @@ from fastapi.testclient import TestClient
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from signal_app.api import app, get_listenbrainz_provider
+from signal_app.api import app, get_listenbrainz_provider, get_musicbrainz_provider
 from signal_app.config import Settings, get_settings
 from signal_app.db import get_session
-from signal_app.domain import ArtistListeningMetrics
+from signal_app.domain import ArtistListeningMetrics, NormalizedArtist, NormalizedRelease
 from signal_app.models import Artist, ArtistExternalId, ArtistMetricSnapshot, ArtistTracking
 
 
@@ -43,6 +43,8 @@ def test_health_and_artist_not_found(session: Session) -> None:
 
 def test_query_endpoint_returns_tool_trace_and_verified_value(session: Session) -> None:
     artist = Artist(name="Bicep")
+    mbid = "018f79ad-cbb0-7df9-8bd3-610467f94634"
+    artist.external_ids.append(ArtistExternalId(provider="musicbrainz", external_id=mbid))
     session.add(artist)
     session.flush()
     session.add_all(
@@ -73,29 +75,28 @@ def test_query_endpoint_returns_tool_trace_and_verified_value(session: Session) 
     app.dependency_overrides[get_settings] = override_settings
     try:
         with TestClient(app) as client:
-            response = client.post(
-                "/query",
-                json={
-                    "question": "How much has this artist grown over the last 30 days?",
-                    "artist_id": str(artist.id),
-                    "end_date": "2026-05-31",
-                    "source": "test",
-                },
-            )
-        assert response.status_code == 200
-        body = response.json()
-        assert body["supporting_data"]["percentage_change"] == 20.0
-        assert body["tools"][0]["tool"] == "calculate_growth"
-        assert body["sources"] == ["test"]
+            for artist_ref in ({"artist_id": str(artist.id)}, {"musicbrainz_id": mbid}):
+                response = client.post(
+                    "/query",
+                    json={
+                        "question": "How much has this artist grown over the last 30 days?",
+                        **artist_ref,
+                        "end_date": "2026-05-31",
+                        "source": "test",
+                    },
+                )
+                assert response.status_code == 200
+                body = response.json()
+                assert body["supporting_data"]["percentage_change"] == 20.0
+                assert body["tools"][0]["tool"] == "calculate_growth"
+                assert body["sources"] == ["test"]
     finally:
         app.dependency_overrides.clear()
 
 
 def test_refresh_metrics_endpoint_persists_real_source_idempotently(session: Session) -> None:
     artist = Artist(name="Floating Points")
-    artist.external_ids.append(
-        ArtistExternalId(provider="musicbrainz", external_id="artist-mbid")
-    )
+    artist.external_ids.append(ArtistExternalId(provider="musicbrainz", external_id="artist-mbid"))
     session.add(artist)
     session.commit()
 
@@ -155,5 +156,62 @@ def test_watchlist_lists_refreshes_and_removes_artists(session: Session) -> None
         assert after.json()[0]["last_real_snapshot"]["listen_count"] == 25_000
         assert removed.status_code == 204
         assert final.json() == []
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_untracked_artist_lookups_do_not_import_or_track_artist(session: Session) -> None:
+    def override_session() -> Iterator[Session]:
+        yield session
+
+    class FakeMusicBrainzProvider:
+        def get_artist(self, external_id: str) -> NormalizedArtist:
+            return NormalizedArtist(external_id=external_id, name="Example Artist", country="GB")
+
+        def get_artist_releases(self, external_id: str) -> list[NormalizedRelease]:
+            return [NormalizedRelease(external_id=external_id, title="Example Album")]
+
+    app.dependency_overrides[get_session] = override_session
+    app.dependency_overrides[get_musicbrainz_provider] = FakeMusicBrainzProvider
+    app.dependency_overrides[get_listenbrainz_provider] = FakeListenBrainzProvider
+    mbid = "018f79ad-cbb0-7df9-8bd3-610467f94634"
+    try:
+        with TestClient(app) as client:
+            for question, expected, tool, source in (
+                ("Who is this artist?", "Example Artist", "get_artist", "musicbrainz"),
+                (
+                    "What albums have they released?",
+                    "Example Album",
+                    "get_artist_releases",
+                    "musicbrainz",
+                ),
+                (
+                    "How many listeners do they have?",
+                    "1,250 unique listeners",
+                    "get_artist_metrics",
+                    "listenbrainz",
+                ),
+            ):
+                response = client.post(
+                    "/query", json={"question": question, "musicbrainz_id": mbid}
+                )
+                assert response.status_code == 200
+                body = response.json()
+                assert expected in body["answer"]
+                assert body["tools"][0]["tool"] == tool
+                assert body["source_urls"] == [f"https://{source}.org/artist/{mbid}"]
+            response = client.post(
+                "/query",
+                json={
+                    "question": "How much did their listenership grow last month?",
+                    "musicbrainz_id": mbid,
+                },
+            )
+            assert response.status_code == 200
+            assert response.json()["status"] == "insufficient_data"
+            assert "Add them to the watchlist" in response.json()["answer"]
+            assert client.get("/watchlist").json() == []
+            assert session.scalar(select(Artist)) is None
+            assert session.scalar(select(ArtistMetricSnapshot)) is None
     finally:
         app.dependency_overrides.clear()

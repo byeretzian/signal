@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import time
 import uuid
 from collections.abc import AsyncIterator
@@ -11,15 +12,18 @@ from typing import Annotated
 import structlog
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response, status
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
 from signal_app.agent import (
+    LISTENING_TERMS,
     GrowthAgent,
     OpenAIQuestionInterpreter,
     QueryResponse,
     RuleBasedQuestionInterpreter,
+    ToolExecution,
+    is_growth_question,
 )
 from signal_app.catalog import ArtistNotFoundError, get_artist, import_artist
 from signal_app.config import Settings, get_settings
@@ -37,6 +41,7 @@ from signal_app.ingestion import MissingArtistExternalIdError, refresh_artist_me
 from signal_app.logging import configure_logging
 from signal_app.models import (
     Artist,
+    ArtistExternalId,
     ArtistMetricSnapshot,
     CollectionRun,
     DigestPublication,
@@ -63,9 +68,81 @@ class ImportedArtistResponse(BaseModel):
 
 class QueryRequest(BaseModel):
     question: str = Field(min_length=3, max_length=1_000)
-    artist_id: uuid.UUID
+    artist_id: uuid.UUID | None = None
+    musicbrainz_id: uuid.UUID | None = None
     end_date: date = Field(default_factory=lambda: utc_now().date())
     source: str = Field(default="demo", min_length=1, max_length=50)
+
+    @model_validator(mode="after")
+    def require_one_artist(self) -> QueryRequest:
+        if (self.artist_id is None) == (self.musicbrainz_id is None):
+            raise ValueError("Supply exactly one artist_id or musicbrainz_id")
+        return self
+
+
+def query_catalog(
+    question: str,
+    mbid: str,
+    catalog: MusicBrainzProvider,
+    metrics: ListenBrainzProvider,
+) -> QueryResponse | None:
+    lowered = question.casefold()
+    if is_growth_question(lowered):
+        return None
+    started = time.monotonic()
+    if re.search(r"\b(releases?|released|albums?|discography|singles?|eps?)\b", lowered):
+        releases = catalog.get_artist_releases(mbid)
+        answer = (
+            "MusicBrainz releases include "
+            + ", ".join(dict.fromkeys(release.title for release in releases))
+            + "."
+            if releases
+            else "MusicBrainz returned no releases for this artist."
+        )
+        source, tool = "musicbrainz", "get_artist_releases"
+    elif LISTENING_TERMS.search(lowered):
+        totals = metrics.get_artist_metrics(mbid)
+        values = [
+            f"{value:,} {label}"
+            for value, label in (
+                (totals.listen_count, "listens"),
+                (totals.listener_count, "unique listeners"),
+            )
+            if value is not None
+        ]
+        answer = (
+            "ListenBrainz currently reports " + " and ".join(values) + "."
+            if values
+            else "ListenBrainz has no totals for this artist."
+        )
+        source, tool = "listenbrainz", "get_artist_metrics"
+    elif re.search(r"\b(who|about|where|country|artist profile)\b", lowered):
+        artist = catalog.get_artist(mbid)
+        details = [item for item in (artist.disambiguation, artist.country) if item]
+        answer = (
+            f"MusicBrainz lists {artist.name}"
+            + (f" ({', '.join(details)})" if details else "")
+            + "."
+        )
+        source, tool = "musicbrainz", "get_artist"
+    else:
+        return None
+    return QueryResponse(
+        run_id=uuid.uuid4(),
+        answer=answer,
+        supporting_data=None,
+        sources=[source],
+        source_urls=[f"https://{source}.org/artist/{mbid}"],
+        tools=[
+            ToolExecution(
+                tool=tool,
+                arguments={"musicbrainz_id": mbid},
+                duration_ms=round((time.monotonic() - started) * 1000, 2),
+                success=True,
+            )
+        ],
+        caveats=["Counts reflect the ListenBrainz community."] if source == "listenbrainz" else [],
+    )
 
 
 def artist_to_read(artist: Artist) -> ArtistRead:
@@ -377,11 +454,48 @@ def query_signal(
     payload: QueryRequest,
     session: Annotated[Session, Depends(get_session)],
     settings: Annotated[Settings, Depends(get_settings)],
+    catalog: Annotated[MusicBrainzProvider, Depends(get_musicbrainz_provider)],
+    metrics: Annotated[ListenBrainzProvider, Depends(get_listenbrainz_provider)],
 ) -> QueryResponse:
-    try:
-        artist = get_artist(session, payload.artist_id)
-    except ArtistNotFoundError as exc:
-        raise HTTPException(status_code=404, detail="Artist not found") from exc
+    artist: Artist | None
+    if payload.artist_id is not None:
+        try:
+            artist = get_artist(session, payload.artist_id)
+        except ArtistNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="Artist not found") from exc
+        mbid = next(
+            (ext.external_id for ext in artist.external_ids if ext.provider == "musicbrainz"), None
+        )
+    else:
+        mbid = str(payload.musicbrainz_id)
+        artist = session.scalar(
+            select(Artist)
+            .join(ArtistExternalId)
+            .where(ArtistExternalId.provider == "musicbrainz", ArtistExternalId.external_id == mbid)
+        )
+    if mbid:
+        try:
+            live = query_catalog(payload.question, mbid, catalog, metrics)
+        except ProviderError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        if live is not None:
+            return live
+    if artist is None:
+        is_growth = is_growth_question(payload.question)
+        return QueryResponse(
+            run_id=uuid.uuid4(),
+            answer=(
+                "Signal has insufficient snapshot history for this artist. "
+                "Add them to the watchlist to start collecting daily observations."
+                if is_growth
+                else "Ask about the artist, their releases, current ListenBrainz totals, or growth."
+            ),
+            status="insufficient_data" if is_growth else "unsupported",
+            supporting_data=None,
+            tools=[],
+            sources=[],
+            caveats=[],
+        )
     interpreter = (
         OpenAIQuestionInterpreter(model=settings.openai_model, api_key=settings.openai_api_key)
         if settings.openai_api_key
@@ -393,5 +507,9 @@ def query_signal(
         artist_id=artist.id,
         artist_name=artist.name,
         end_date=payload.end_date,
-        source=payload.source,
+        source=(
+            "listenbrainz"
+            if payload.musicbrainz_id is not None and "source" not in payload.model_fields_set
+            else payload.source
+        ),
     )
