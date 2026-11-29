@@ -46,6 +46,7 @@ from signal_app.models import (
     CollectionRun,
     DigestPublication,
     Release,
+    WorkflowRun,
     utc_now,
 )
 from signal_app.providers.errors import ProviderError
@@ -367,6 +368,21 @@ def collection_status(session: Annotated[Session, Depends(get_session)]) -> dict
     expected_day = (now - timedelta(hours=3)).date()
     artists = [tracked_artist_to_read(artist) for artist in list_tracked_artists(session)]
     return {
+        "workflow_failures": [
+            dict(row)
+            for row in session.execute(
+                select(
+                    WorkflowRun.workflow,
+                    WorkflowRun.snapshot_date,
+                    WorkflowRun.failure_count,
+                    WorkflowRun.last_error,
+                    WorkflowRun.last_failed_at,
+                    WorkflowRun.next_retry_at,
+                )
+                .where(WorkflowRun.failure_count > 0, WorkflowRun.drafted_at.is_(None))
+                .order_by(WorkflowRun.last_failed_at.desc())
+            ).mappings()
+        ],
         "last_successful_collection": successful,
         "latest_collection_date": latest.snapshot_date if latest else None,
         "expected_snapshot_date": expected_day,

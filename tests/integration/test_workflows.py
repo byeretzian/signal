@@ -350,3 +350,67 @@ def test_review_api_requires_auth_and_approves_exact_draft(
                 assert client.get("/review/digests", headers=headers).json()["status"] == "undone"
         finally:
             app.dependency_overrides.clear()
+
+
+def test_interrupted_draft_write_can_be_retried(workflow_db: Engine) -> None:
+    with Session(workflow_db) as collector:
+        seed_artist(collector, "interrupted")
+        day = collect(collector, SyntheticProvider(), "synthetic-interruption").snapshot_date
+
+    # Lose the worker after sending the draft to the database, before committing it.
+    def interrupt_commit(worker: Session) -> None:
+        worker.flush()
+        raise ConnectionAbortedError("Simulated worker interruption")
+
+    with Session(workflow_db) as worker:
+        event.listen(worker, "before_commit", interrupt_commit, once=True)
+        with pytest.raises(ConnectionAbortedError, match="Simulated worker interruption"):
+            draft_next(worker)
+
+    with Session(workflow_db) as replacement:
+        queued = replacement.get_one(WorkflowRun, (GROWTH, day))
+        assert queued.draft is None and queued.drafted_at is None
+        recovered = draft_next(replacement)
+        assert recovered is queued and recovered.draft is not None
+        assert recovered.draft["trigger"]["execution"] == "synthetic-interruption"
+        remaining = draft_next(replacement)
+        assert remaining is not None and remaining.workflow == FRESHNESS
+        assert draft_next(replacement) is None
+
+
+def test_failed_draft_is_visible_across_worker_restarts(workflow_db, monkeypatch):
+    from dataclasses import replace
+
+    from signal_app import workflows
+
+    with Session(workflow_db) as session:
+        seed_artist(session, "retry")
+        day = collect(session, SyntheticProvider(), "synthetic-retry").snapshot_date
+
+    def broken_tool(session, run):
+        raise ValueError("sensitive input")
+
+    monkeypatch.setitem(
+        workflows.WORKFLOWS, GROWTH, replace(workflows.WORKFLOWS[GROWTH], tool=broken_tool)
+    )
+    now = utc_now()
+    for attempt, delay in enumerate([1, 5, None], start=1):
+        monkeypatch.setattr(workflows, "utc_now", lambda now=now: now)
+        with Session(workflow_db) as worker, pytest.raises(workflows.DraftAttemptFailed):
+            draft_next(worker)
+        with Session(workflow_db) as operator:
+            [failure] = collection_status(operator)["workflow_failures"]
+            assert failure["workflow"] == GROWTH and failure["snapshot_date"] == day
+            assert failure["failure_count"] == attempt
+            assert failure["last_error"] == "ValueError"
+            retry = failure["next_retry_at"]
+            if delay:
+                assert retry - failure["last_failed_at"] == timedelta(minutes=delay)
+            else:
+                assert retry is None
+            if attempt == 1:
+                assert draft_next(operator).workflow == FRESHNESS
+            assert draft_next(operator) is None
+        now += timedelta(days=1)
+    with Session(workflow_db) as worker:
+        assert draft_next(worker) is None
