@@ -17,6 +17,19 @@ from signal_app.analytics import GrowthResult, calculate_growth
 logger = structlog.get_logger(__name__)
 
 
+GROWTH_TERMS = re.compile(r"\b(grow\w*|chang\w*|increas\w*|declin\w*|decreas\w*|trend\w*)\b")
+LISTENING_TERMS = re.compile(r"\b(listeners?|listens?|plays?|popular\w*)\b")
+HISTORY_PERIOD = re.compile(r"\b(last|past|previous)\s+(\d+\s+)?(days?|weeks?|months?|years?)\b")
+
+
+def is_growth_question(question: str) -> bool:
+    lowered = question.casefold()
+    return bool(
+        GROWTH_TERMS.search(lowered)
+        or (LISTENING_TERMS.search(lowered) and HISTORY_PERIOD.search(lowered))
+    )
+
+
 class QuestionPlan(BaseModel):
     action: Literal["calculate_growth", "unsupported"]
     days: int = Field(default=30, ge=1, le=3650)
@@ -32,12 +45,19 @@ class RuleBasedQuestionInterpreter:
 
     def interpret(self, question: str) -> QuestionPlan:
         lowered = question.lower()
-        if not any(word in lowered for word in ("grow", "growth", "change", "increased")):
+        if not is_growth_question(lowered):
             return QuestionPlan(action="unsupported")
-        match = re.search(r"(?:last|over)\s+(\d+)\s+days?", lowered)
-        days = int(match.group(1)) if match else 30
+        match = re.search(
+            r"(?:last|past|previous|over)\s+(?:(\d+)\s+)?(day|week|month|year)s?\b", lowered
+        )
+        days = 30
+        if match:
+            days = (
+                int(match.group(1) or 1)
+                * {"day": 1, "week": 7, "month": 30, "year": 365}[match.group(2)]
+            )
         metric = "listen_count" if "plays" in lowered or "listens" in lowered else "listener_count"
-        return QuestionPlan(action="calculate_growth", days=min(days, 3650), metric=metric)
+        return QuestionPlan(action="calculate_growth", days=max(1, min(days, 3650)), metric=metric)
 
 
 class OpenAIQuestionInterpreter:
@@ -71,6 +91,8 @@ class ToolExecution(BaseModel):
 class QueryResponse(BaseModel):
     run_id: uuid.UUID
     answer: str
+    status: str | None = None
+    source_urls: list[str] = Field(default_factory=list)
     supporting_data: GrowthResult | None
     tools: list[ToolExecution]
     sources: list[str]
@@ -210,6 +232,7 @@ class GrowthAgent:
             run_id=run_id,
             answer=state["answer"],
             supporting_data=growth,
+            status=growth.status if growth else "unsupported",
             tools=state.get("tools", []),
             sources=[growth.source] if growth else [],
             caveats=state.get("caveats", []),
