@@ -9,13 +9,17 @@ from datetime import timedelta
 from pathlib import Path
 
 import pytest
+from fastapi.testclient import TestClient
+from pydantic import SecretStr
 from sqlalchemy import Engine, create_engine, event, func, select, text
 from sqlalchemy.exc import IntegrityError, ProgrammingError
 from sqlalchemy.orm import Session
 
-from signal_app.api import collection_status, digest_history
+from signal_app import review_api
+from signal_app.api import app, collection_status, digest_history
 from signal_app.collect_metrics import collect
-from signal_app.db import Base
+from signal_app.config import Settings, get_settings
+from signal_app.db import Base, get_session
 from signal_app.digest_publisher import publish, undo
 from signal_app.digest_review import approve
 from signal_app.domain import ArtistListeningMetrics
@@ -289,3 +293,60 @@ def test_postgres_roles_keep_approval_and_publication_separate(workflow_db: Engi
                 connection.exec_driver_sql(f"DROP OWNED BY {role}")
                 connection.exec_driver_sql(f"DROP ROLE {role}")
             connection.commit()
+
+
+def test_review_api_requires_auth_and_approves_exact_draft(
+    workflow_db: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with Session(workflow_db, expire_on_commit=False) as session:
+        seed_artist(session, "review")
+        collection = collect(session, SyntheticProvider(), "synthetic-review")
+        run = draft_next(session)
+        assert run is not None
+        approval_path = f"/review/digests/{collection.snapshot_date}/approval"
+
+        def override_session() -> Iterator[Session]:
+            yield session
+
+        def settings() -> Settings:
+            return Settings(
+                digest_review_token=SecretStr("review-test-token"),
+                digest_review_database_url=SecretStr("sqlite://"),
+            )
+
+        app.dependency_overrides[get_session] = override_session
+        app.dependency_overrides[get_settings] = settings
+        monkeypatch.setattr(
+            review_api, "reviewer_session_factory", lambda _: lambda: Session(workflow_db)
+        )
+        monkeypatch.setattr(review_api, "database_actor", lambda _: "test-reviewer")
+        headers = {"Authorization": "Bearer review-test-token"}
+        try:
+            with TestClient(app) as client:
+                assert client.get("/review/digests").status_code == 401
+                assert client.post(approval_path, json={"draft_hash": "0" * 64}).status_code == 401
+                draft = client.get("/review/digests", headers=headers)
+                assert draft.status_code == 200
+                assert draft.headers["Cache-Control"] == "no-store"
+                body = draft.json()
+                assert body["status"] == "draft"
+                assert body["draft"]["results"][0]["evidence"]["status"] == "insufficient_data"
+                stale = client.post(approval_path, json={"draft_hash": "0" * 64}, headers=headers)
+                assert stale.status_code == 409
+                approved = client.post(
+                    approval_path, json={"draft_hash": body["draft_hash"]}, headers=headers
+                )
+                assert approved.status_code == 200
+                assert approved.json()["approved_by"] == "test-reviewer"
+                assert client.get("/review/digests", headers=headers).json()["status"] == "approved"
+                with Session(workflow_db) as publisher:
+                    publish(publisher, collection.snapshot_date, "test-publisher")
+                session.expire_all()
+                published = client.get("/review/digests", headers=headers)
+                assert published.json()["status"] == "published"
+                with Session(workflow_db) as publisher:
+                    undo(publisher, collection.snapshot_date, "test-publisher")
+                session.expire_all()
+                assert client.get("/review/digests", headers=headers).json()["status"] == "undone"
+        finally:
+            app.dependency_overrides.clear()
