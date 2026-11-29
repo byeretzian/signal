@@ -181,6 +181,10 @@ class WorkflowRun(Base):
         ForeignKey("collection_runs.snapshot_date"), primary_key=True
     )
     queued_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    failure_count: Mapped[int] = mapped_column(Integer, server_default="0")
+    last_error: Mapped[str | None] = mapped_column(String(128))
+    last_failed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    next_retry_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     trigger_input: Mapped[dict[str, Any]] = mapped_column(JSON)
     drafted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     draft: Mapped[dict[str, Any] | None] = mapped_column(JSON(none_as_null=True))

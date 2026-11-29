@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sys
 import time
 import uuid
 from collections.abc import Callable
@@ -151,18 +152,62 @@ def choose_highlight(rows: list[dict[str, Any]], *, model: str, api_key: str) ->
     }
 
 
+RETRY_DELAYS = (timedelta(minutes=1), timedelta(minutes=5))
+
+
+class DraftAttemptFailed(Exception):
+    pass
+
+
 def draft_next(
     session: Session, *, model: str = "", api_key: str | None = None
 ) -> WorkflowRun | None:
     run = session.scalar(
         select(WorkflowRun)
-        .where(WorkflowRun.draft.is_(None))
+        .where(
+            WorkflowRun.draft.is_(None),
+            (WorkflowRun.failure_count == 0) | (WorkflowRun.next_retry_at <= utc_now()),
+        )
         .order_by(WorkflowRun.snapshot_date, WorkflowRun.workflow)
         .limit(1)
         .with_for_update(skip_locked=True)
     )
     if run is None:
         return None
+    try:
+        # Keep the row lock if a read-only tool query fails on PostgreSQL.
+        with session.connection().begin_nested():
+            draft = build_draft(session, run, model=model, api_key=api_key)
+    except Exception as exc:
+        run.failure_count += 1
+        run.last_failed_at = utc_now()
+        run.last_error = type(exc).__name__[:128]
+        run.next_retry_at = (
+            run.last_failed_at + RETRY_DELAYS[run.failure_count - 1]
+            if run.failure_count <= len(RETRY_DELAYS)
+            else None
+        )
+        message = (
+            f"{run.workflow} {run.snapshot_date} attempt {run.failure_count}: {run.last_error}; "
+            + (
+                f"retry eligible at {run.next_retry_at}"
+                if run.next_retry_at
+                else "terminal failure"
+            )
+        )
+        session.commit()
+        raise DraftAttemptFailed(message) from exc
+
+    run.draft = draft
+    run.drafted_at = utc_now()
+    run.next_retry_at = None
+    session.commit()
+    return run
+
+
+def build_draft(
+    session: Session, run: WorkflowRun, *, model: str, api_key: str | None
+) -> dict[str, Any]:
     config = WORKFLOWS[run.workflow]
     started = time.monotonic()
     rows = config.tool(session, run)
@@ -181,7 +226,7 @@ def draft_next(
                 "model_error": type(exc).__name__,
             }
         plan["model_duration_ms"] = round((time.monotonic() - model_started) * 1000, 2)
-    run.draft = {
+    return {
         "workflow": run.workflow,
         "snapshot_date": run.snapshot_date.isoformat(),
         "trigger": {"event": config.trigger, "execution": run.trigger_input["execution"]},
@@ -212,9 +257,6 @@ def draft_next(
         "results": rows,
         **plan,
     }
-    run.drafted_at = utc_now()
-    session.commit()
-    return run
 
 
 def draft_hash(draft: dict[str, Any]) -> str:
@@ -228,10 +270,21 @@ def main() -> None:
 
     settings = get_settings()
     with SessionLocal() as session:
-        while (
-            run := draft_next(session, model=settings.openai_model, api_key=settings.openai_api_key)
-        ) is not None:
+        failed = False
+        while True:
+            try:
+                run = draft_next(
+                    session, model=settings.openai_model, api_key=settings.openai_api_key
+                )
+            except DraftAttemptFailed as exc:
+                print(exc, file=sys.stderr)
+                failed = True
+                continue
+            if run is None:
+                break
             print(json.dumps(run.draft))
+        if failed:
+            raise SystemExit(1)
 
 
 if __name__ == "__main__":

@@ -12,7 +12,7 @@ GRANT INSERT, UPDATE ON artist_metric_snapshots, collection_runs TO signal_colle
 GRANT INSERT (workflow, snapshot_date, queued_at, trigger_input) ON workflow_runs TO signal_collector;
 
 GRANT SELECT ON artist_metric_snapshots, collection_runs, workflow_runs TO signal_drafter;
-GRANT UPDATE (draft, drafted_at) ON workflow_runs TO signal_drafter;
+GRANT UPDATE (draft, drafted_at, failure_count, last_error, last_failed_at, next_retry_at) ON workflow_runs TO signal_drafter;
 
 GRANT SELECT ON workflow_runs, digest_approvals TO signal_reviewer;
 GRANT INSERT ON digest_approvals TO signal_reviewer;
@@ -22,5 +22,7 @@ GRANT INSERT ON digest_publications TO signal_publisher;
 GRANT UPDATE (undone_at, undone_by) ON digest_publications TO signal_publisher;
 
 GRANT SELECT ON collection_runs, digest_publications TO signal_api;
+GRANT SELECT (workflow, snapshot_date, drafted_at, failure_count, last_error, last_failed_at, next_retry_at)
+    ON workflow_runs TO signal_api;
 -- The API also needs the existing catalog, tracking, and snapshots permissions.
 -- Run Alembic as the schema owner before launching the API with the signal_api login.

@@ -176,6 +176,14 @@ share Signal's hosted Postgres database. See the [deployment and verification ru
 The watchlist shows the last successful daily run, overdue artists, and the latest collection errors.
 Approved digests are available through `GET /digests`.
 
+The watchlist and `GET /metrics/collection-status` show unresolved drafting failures
+for both workflows. Each entry identifies the workflow and snapshot date, failed
+attempt count, latest error class, and UTC retry eligibility. The next worker
+invocation can retry after one minute for the first failure and five minutes for
+the second. The daily schedule may run later. A third failure ends automatic
+retries for that run. Successful recovery clears the entry from the watchlist.
+Apply Alembic revision `20261128_0005` before deploying these worker and API changes.
+
 ## Roadmap
 
 - Add genre/style, label, track, and richer artist-credit models.

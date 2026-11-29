@@ -36,6 +36,10 @@ type TrackedArtist = {
 };
 
 type CollectionStatus = {
+  workflow_failures?: Array<{
+    workflow: string; snapshot_date: string; failure_count: number;
+    last_error: string; last_failed_at: string; next_retry_at: string | null;
+  }>;
   last_successful_collection: string | null;
   artists: Array<{ artist_id: string; stale: boolean; last_run_error: string | null }>;
 };
@@ -302,6 +306,17 @@ export default function Home() {
             {busy === "refresh-all" ? "Refreshing…" : "Refresh all"}
           </button>
         </div>
+
+        {collectionStatus?.workflow_failures?.map((failure) => (
+          <p key={failure.workflow + failure.snapshot_date}>
+            <strong>{failure.workflow} · {failure.snapshot_date}</strong><br />
+            {failure.failure_count} failed {failure.failure_count === 1 ? "attempt" : "attempts"}.
+            {" "}Last error: {failure.last_error} at {new Date(failure.last_failed_at).toUTCString()}.
+            {" "}{failure.next_retry_at
+              ? `Eligible for retry at ${new Date(failure.next_retry_at).toUTCString()}.`
+              : "Automatic retries exhausted."}
+          </p>
+        ))}
 
         {watchlist.length > 0 && (
           <div className="watchlist">
