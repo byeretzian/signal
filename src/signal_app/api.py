@@ -51,6 +51,7 @@ from signal_app.models import (
 from signal_app.providers.errors import ProviderError
 from signal_app.providers.listenbrainz import ListenBrainzProvider
 from signal_app.providers.musicbrainz import MusicBrainzProvider
+from signal_app.review_api import router as review_router
 from signal_app.tracking import list_tracked_artists, track_artist, untrack_artist
 
 logger = structlog.get_logger(__name__)
@@ -229,6 +230,8 @@ app = FastAPI(
     description="Evidence-backed music intelligence",
     lifespan=lifespan,
 )
+app.include_router(review_router)
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=list(get_settings().cors_origins),

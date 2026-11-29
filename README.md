@@ -64,6 +64,20 @@ To seed a standalone demo artist manually:
 docker compose exec api python -m signal_app.seed
 ```
 
+## Test digest review before history builds up
+
+Run `pytest -q tests/integration/test_workflows.py` to exercise collection, drafting,
+review, publication, and undo with disposable, clearly labeled fixtures. These tests
+use no provider credentials. With only one real observation, the growth digest should
+show insufficient history.
+
+To review an existing draft in the app, configure `DIGEST_REVIEW_DATABASE_URL` with the
+restricted reviewer Postgres connection and `DIGEST_REVIEW_TOKEN` with a strong
+single-reviewer token. Open `http://localhost:3000/review`, enter the token, and load the
+latest draft or a UTC snapshot date. The reviewer connection and the app's
+`DATABASE_URL` must point at the same database. Publishing and undo still use the
+separate publisher command.
+
 ## Run tests locally
 
 Python 3.12 and Node.js 22 LTS are the project targets.

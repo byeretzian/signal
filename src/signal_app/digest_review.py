@@ -25,7 +25,7 @@ def lock_digest(session: Session, day: date) -> None:
 
 def approve(session: Session, day: date, version: str, actor: str) -> DigestApproval:
     lock_digest(session, day)
-    draft = session.get_one(WorkflowRun, (GROWTH, day)).draft
+    draft = session.get_one(WorkflowRun, (GROWTH, day), populate_existing=True).draft
     if draft is None or draft_hash(draft) != version:
         raise ValueError("Approval must match the current draft hash")
     approval = session.get(DigestApproval, (GROWTH, day))
