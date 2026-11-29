@@ -414,3 +414,23 @@ def test_failed_draft_is_visible_across_worker_restarts(workflow_db, monkeypatch
         now += timedelta(days=1)
     with Session(workflow_db) as worker:
         assert draft_next(worker) is None
+
+
+def test_public_dashboard_shows_only_real_observations_and_published_digests(workflow_db) -> None:
+    from signal_app.public_dashboard import render_dashboard
+
+    with Session(workflow_db) as session:
+        seed_artist(session, "<fixture>", "listenbrainz", synthetic_marker=True)
+        seed_artist(session, "history", "listenbrainz")
+        day = collect(session, SyntheticProvider(), "private-execution-token").snapshot_date
+        run = draft_next(session)
+        assert run is not None and run.draft
+        page = render_dashboard(session)
+        assert "&lt;fixture&gt;" in page and "<fixture>" not in page
+        assert "+50.00%" in page and "Insufficient history" in page
+        assert "private-execution-token" not in page and "<details>" not in page
+        approve(session, day, draft_hash(run.draft), "reviewer")
+        publish(session, day, "publisher")
+        assert "<details>" in render_dashboard(session)
+        undo(session, day, "publisher")
+        assert "<details>" not in render_dashboard(session)

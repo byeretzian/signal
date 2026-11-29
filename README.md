@@ -11,6 +11,8 @@ over 30 days. The LLM plans the request; SQL/Python performs the calculation.
 Milestone 2 is underway. Its first slice adds provider-reported ListenBrainz popularity snapshots,
 idempotent daily refreshes, and explicit provenance without manufacturing historical data.
 
+Explore the [public artist watchlist](https://byeretzian.github.io/signal/) to see the latest real observations and published digests. GitHub Pages refreshes after each hosted collection.
+
 ## Why it exists
 
 Music questions often mix catalog knowledge with numerical claims. Signal separates those concerns:

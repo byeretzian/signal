@@ -26,3 +26,12 @@ On a public repository, GitHub may disable scheduled workflows after 60 days wit
 repository activity. Re-enable the workflow from Actions if that happens.
 
 [GitHub scheduled workflow behavior](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule)
+
+### Public watchlist
+
+The public site serves static HTML from GitHub Pages. The build reads Neon with a
+dedicated login using the permissions in [dashboard-grants.sql](dashboard-grants.sql).
+Store that login URL as the Actions secret `SIGNAL_DASHBOARD_DATABASE_URL` and set
+the Pages build source to GitHub Actions. The workflow rebuilds after each daily
+collection. Run **Publish public watchlist** to refresh immediately after a publication
+or undo. Watchlist management, review, and publication stay in the private operator tools.

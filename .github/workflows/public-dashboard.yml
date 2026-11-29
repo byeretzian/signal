@@ -1,0 +1,57 @@
+name: Publish public watchlist
+on:
+  workflow_dispatch:
+  workflow_run:
+    workflows: ["Daily Signal collection"]
+    branches: [main]
+    types: [completed]
+  push:
+    branches: [main]
+    paths:
+      - 'src/signal_app/**'
+      - 'pyproject.toml'
+      - '.github/workflows/public-dashboard.yml'
+
+permissions: {}
+concurrency:
+  group: public-watchlist
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install .
+      - name: Render public observations
+        env:
+          DATABASE_URL: ${{ secrets.SIGNAL_DASHBOARD_DATABASE_URL }}
+        run: |
+          : "${DATABASE_URL:?Missing dashboard reader}"
+          python -m signal_app.public_dashboard
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: public-dashboard
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.publish.outputs.page_url }}
+    steps:
+      - name: Publish dashboard
+        id: publish
+        uses: actions/deploy-pages@v4
