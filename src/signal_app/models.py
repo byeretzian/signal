@@ -181,6 +181,10 @@ class WorkflowRun(Base):
         ForeignKey("collection_runs.snapshot_date"), primary_key=True
     )
     queued_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    attempt_count: Mapped[int] = mapped_column(Integer, server_default="0")
+    attempts: Mapped[list[dict[str, Any]]] = mapped_column(JSON, server_default="[]")
+    claim_token: Mapped[uuid.UUID | None]
+    claim_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     failure_count: Mapped[int] = mapped_column(Integer, server_default="0")
     last_error: Mapped[str | None] = mapped_column(String(128))
     last_failed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

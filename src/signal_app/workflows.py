@@ -7,7 +7,7 @@ import time
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
 from openai import OpenAIError
@@ -24,6 +24,14 @@ FRESHNESS = "watchlist-freshness"
 
 
 @dataclass(frozen=True)
+class DraftClaim:
+    workflow: str
+    snapshot_date: date
+    trigger_input: dict[str, Any]
+    token: uuid.UUID
+
+
+@dataclass(frozen=True)
 class Workflow:
     owner: str
     trigger: str
@@ -31,10 +39,10 @@ class Workflow:
     requires_approval: bool
     evaluation_suite: str
     prompt_version: str
-    tool: Callable[[Session, WorkflowRun], list[dict[str, Any]]]
+    tool: Callable[[Session, DraftClaim], list[dict[str, Any]]]
 
 
-def growth_tool(session: Session, run: WorkflowRun) -> list[dict[str, Any]]:
+def growth_tool(session: Session, run: DraftClaim) -> list[dict[str, Any]]:
     rows = []
     for artist in run.trigger_input["results"]:
         growth = calculate_growth(
@@ -55,7 +63,7 @@ def growth_tool(session: Session, run: WorkflowRun) -> list[dict[str, Any]]:
     return rows
 
 
-def freshness_tool(session: Session, run: WorkflowRun) -> list[dict[str, Any]]:
+def freshness_tool(session: Session, run: DraftClaim) -> list[dict[str, Any]]:
     rows = []
     for artist in run.trigger_input["results"]:
         last_day = session.scalar(
@@ -153,65 +161,161 @@ def choose_highlight(rows: list[dict[str, Any]], *, model: str, api_key: str) ->
 
 
 RETRY_DELAYS = (timedelta(minutes=1), timedelta(minutes=5))
+CLAIM_DURATION = timedelta(minutes=2)
 
 
 class DraftAttemptFailed(Exception):
     pass
 
 
-def draft_next(
-    session: Session, *, model: str = "", api_key: str | None = None
+def _as_utc(value: datetime) -> datetime:
+    # SQLite returns naive timestamps even for columns declared with a timezone.
+    return value.replace(tzinfo=value.tzinfo or UTC).astimezone(UTC)
+
+
+def record_attempt(
+    run: WorkflowRun,
+    *,
+    ended_at: datetime,
+    execution_ms: int | None,
+    error: str | None,
+) -> None:
+    run.claim_token = None
+    run.claim_expires_at = None
+    run.next_retry_at = None
+    if error is not None:
+        run.failure_count += 1
+        run.last_error = error
+        run.last_failed_at = ended_at
+        if run.failure_count <= len(RETRY_DELAYS):
+            run.next_retry_at = ended_at + RETRY_DELAYS[run.failure_count - 1]
+    run.attempts = [
+        *run.attempts[:-1],
+        {
+            **run.attempts[-1],
+            "ended_at": ended_at.isoformat(),
+            "execution_ms": execution_ms,
+            "error": error,
+            "next_retry_at": run.next_retry_at.isoformat() if run.next_retry_at else None,
+        },
+    ]
+
+
+def claim_next(session: Session) -> DraftClaim | None:
+    while True:
+        now = utc_now()
+        run = session.scalar(
+            select(WorkflowRun)
+            .where(
+                WorkflowRun.draft.is_(None),
+                (WorkflowRun.claim_expires_at <= now)
+                | (
+                    WorkflowRun.claim_token.is_(None)
+                    & ((WorkflowRun.failure_count == 0) | (WorkflowRun.next_retry_at <= now))
+                ),
+            )
+            .order_by(WorkflowRun.snapshot_date, WorkflowRun.workflow)
+            .limit(1)
+            .with_for_update(skip_locked=True)
+            .execution_options(populate_existing=True)
+        )
+        if run is None:
+            session.commit()
+            return None
+        if run.claim_expires_at is not None:
+            record_attempt(
+                run,
+                ended_at=_as_utc(run.claim_expires_at),
+                execution_ms=None,
+                error="WorkerClaimExpired",
+            )
+            session.commit()
+            continue
+
+        token = uuid.uuid4()
+        ready_at = _as_utc(run.next_retry_at or run.queued_at)
+        run.attempt_count += 1
+        run.attempts = [
+            *run.attempts,
+            {
+                "number": run.attempt_count,
+                "started_at": now.isoformat(),
+                "queue_wait_ms": max(0, round((now - ready_at).total_seconds() * 1000)),
+            },
+        ]
+        run.claim_token = token
+        run.claim_expires_at = now + CLAIM_DURATION
+        claim = DraftClaim(run.workflow, run.snapshot_date, run.trigger_input, token)
+        session.commit()
+        return claim
+
+
+def finish_attempt(
+    session: Session,
+    claim: DraftClaim,
+    started: float,
+    *,
+    draft: dict[str, Any] | None = None,
+    error: str | None = None,
 ) -> WorkflowRun | None:
+    elapsed_ms = round((time.monotonic() - started) * 1000)
     run = session.scalar(
         select(WorkflowRun)
         .where(
-            WorkflowRun.draft.is_(None),
-            (WorkflowRun.failure_count == 0) | (WorkflowRun.next_retry_at <= utc_now()),
+            WorkflowRun.workflow == claim.workflow,
+            WorkflowRun.snapshot_date == claim.snapshot_date,
+            WorkflowRun.claim_token == claim.token,
         )
-        .order_by(WorkflowRun.snapshot_date, WorkflowRun.workflow)
-        .limit(1)
-        .with_for_update(skip_locked=True)
+        .with_for_update()
+        .execution_options(populate_existing=True)
     )
-    if run is None:
-        return None
-    try:
-        # Keep the row lock if a read-only tool query fails on PostgreSQL.
-        with session.connection().begin_nested():
-            draft = build_draft(session, run, model=model, api_key=api_key)
-    except Exception as exc:
-        run.failure_count += 1
-        run.last_failed_at = utc_now()
-        run.last_error = type(exc).__name__[:128]
-        run.next_retry_at = (
-            run.last_failed_at + RETRY_DELAYS[run.failure_count - 1]
-            if run.failure_count <= len(RETRY_DELAYS)
-            else None
-        )
-        message = (
-            f"{run.workflow} {run.snapshot_date} attempt {run.failure_count}: {run.last_error}; "
-            + (
-                f"retry eligible at {run.next_retry_at}"
-                if run.next_retry_at
-                else "terminal failure"
-            )
-        )
+    now = utc_now()
+    if run is None or run.claim_expires_at is None or _as_utc(run.claim_expires_at) <= now:
         session.commit()
-        raise DraftAttemptFailed(message) from exc
+        return None
 
-    run.draft = draft
-    run.drafted_at = utc_now()
-    run.next_retry_at = None
+    record_attempt(run, ended_at=now, execution_ms=elapsed_ms, error=error)
+    if draft is not None:
+        run.draft = draft
+        run.drafted_at = now
     session.commit()
     return run
 
 
+def draft_next(
+    session: Session, *, model: str = "", api_key: str | None = None
+) -> WorkflowRun | None:
+    while (claim := claim_next(session)) is not None:
+        started = time.monotonic()
+        try:
+            draft = build_draft(session, claim, model=model, api_key=api_key)
+        except Exception as exc:
+            session.rollback()
+            run = finish_attempt(session, claim, started, error=type(exc).__name__[:128])
+            if run is not None:
+                retry = (
+                    f"retry eligible at {run.next_retry_at}"
+                    if run.next_retry_at else "terminal failure"
+                )
+                raise DraftAttemptFailed(
+                    f"{run.workflow} {run.snapshot_date} attempt {run.attempt_count}: "
+                    f"{run.last_error}; {retry}"
+                ) from exc
+        else:
+            run = finish_attempt(session, claim, started, draft=draft)
+            if run is not None:
+                return run
+    return None
+
+
 def build_draft(
-    session: Session, run: WorkflowRun, *, model: str, api_key: str | None
+    session: Session, run: DraftClaim, *, model: str, api_key: str | None
 ) -> dict[str, Any]:
     config = WORKFLOWS[run.workflow]
     started = time.monotonic()
     rows = config.tool(session, run)
     tool_ms = round((time.monotonic() - started) * 1000, 2)
+    session.commit()
     plan: dict[str, Any] = {}
     if run.workflow == GROWTH and api_key:
         model_started = time.monotonic()
