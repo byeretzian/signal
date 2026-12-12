@@ -19,6 +19,12 @@ type PersistedArtist = {
   external_ids: Record<string, string>;
 };
 
+type SimilarArtist = {
+  musicbrainz_id: string;
+  name: string;
+  recording_id: string;
+};
+
 type MetricSnapshot = {
   id: string;
   artist_id: string;
@@ -81,8 +87,13 @@ export default function Home() {
   const [question, setQuestion] = useState("How much has this artist grown over the last 30 days?");
   const [source, setSource] = useState<"listenbrainz" | "demo">("listenbrainz");
   const [result, setResult] = useState<QueryResult | null>(null);
-  const [busy, setBusy] = useState<"search" | "import" | "query" | "refresh" | "refresh-all" | "remove" | null>(null);
+  const [busy, setBusy] = useState<"search" | "import" | "query" | "refresh" | "refresh-all" | "remove" | "similar" | "add-similar" | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [discovery, setDiscovery] = useState<{ seedId: string; suggestions: SimilarArtist[] } | null>(null);
+  const [selectedSuggestions, setSelectedSuggestions] = useState<string[]>([]);
+  const [discoveryMessage, setDiscoveryMessage] = useState<string | null>(null);
+  const seedId = artist?.external_ids.musicbrainz ?? preview?.external_id;
+  const suggestions = discovery?.seedId === seedId ? discovery?.suggestions : undefined;
 
   async function loadWatchlist() {
     const [items, collection] = await Promise.all([
@@ -148,6 +159,55 @@ export default function Home() {
       await loadWatchlist();
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : "Import failed");
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function findSimilarArtists(id: string) {
+    setError(null);
+    setDiscoveryMessage(null);
+    setBusy("similar");
+    try {
+      const artists = await api<SimilarArtist[]>(`/artists/${id}/similar`);
+      setDiscovery({ seedId: id, suggestions: artists });
+      setSelectedSuggestions([]);
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "Could not find similar artists");
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function addSelectedArtists() {
+    if (!discovery) return;
+    setError(null);
+    setDiscoveryMessage(null);
+    setBusy("add-similar");
+    const added: string[] = [];
+    const failed: string[] = [];
+    try {
+      for (const candidate of discovery.suggestions) {
+        if (!selectedSuggestions.includes(candidate.musicbrainz_id)) continue;
+        try {
+          await api(`/artists/import/${candidate.musicbrainz_id}`, { method: "POST" });
+          added.push(candidate.musicbrainz_id);
+        } catch {
+          failed.push(candidate.name);
+        }
+      }
+      setDiscovery({
+        ...discovery,
+        suggestions: discovery.suggestions.filter((candidate) => !added.includes(candidate.musicbrainz_id)),
+      });
+      setSelectedSuggestions((selected) => selected.filter((id) => !added.includes(id)));
+      if (added.length) {
+        setDiscoveryMessage(`Added ${added.length} ${added.length === 1 ? "artist" : "artists"} to the watchlist.`);
+        await loadWatchlist();
+      }
+      if (failed.length) setError(`Could not add ${failed.join(", ")}. You can retry the selected artists.`);
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "Could not reload the watchlist");
     } finally {
       setBusy(null);
     }
@@ -290,6 +350,61 @@ export default function Home() {
               {busy === "import" ? "Adding…" : "Add to watchlist"}
             </button>
           </div>
+        )}
+
+        {seedId && (
+          <section className="artist-discovery" aria-label="Artist discovery">
+            <button type="button" disabled={busy !== null} onClick={() => findSimilarArtists(seedId)}>
+              {busy === "similar" ? "Finding artists…" : "Find similar artists"}
+            </button>
+            {suggestions && (
+              <>
+                <p role="status">{discoveryMessage || (suggestions.length
+                  ? "Similar artists from ListenBrainz"
+                  : "ListenBrainz has no more suggestions for this artist.")}</p>
+                {suggestions.length > 0 && (
+                  <fieldset disabled={busy !== null}>
+                    <legend>Choose artists to follow</legend>
+                    <div>
+                      <label>
+                        <input
+                          type="checkbox"
+                          checked={selectedSuggestions.length === suggestions.length}
+                          onChange={(event) => setSelectedSuggestions(event.currentTarget.checked
+                            ? suggestions.map((candidate) => candidate.musicbrainz_id)
+                            : [])}
+                        />
+                        Select all
+                      </label>
+                    </div>
+                    {suggestions.map((candidate) => (
+                      <div key={candidate.musicbrainz_id}>
+                        <label>
+                          <input
+                            type="checkbox"
+                            checked={selectedSuggestions.includes(candidate.musicbrainz_id)}
+                            onChange={(event) => {
+                              const checked = event.currentTarget.checked;
+                              setSelectedSuggestions((selected) => checked
+                                ? [...selected, candidate.musicbrainz_id]
+                                : selected.filter((id) => id !== candidate.musicbrainz_id));
+                            }}
+                          />
+                          {candidate.name}
+                        </label>
+                        <a href={`https://musicbrainz.org/recording/${candidate.recording_id}`} target="_blank" rel="noreferrer" aria-label={`Track details for ${candidate.name}`}>
+                          Track details ↗
+                        </a>
+                      </div>
+                    ))}
+                    <button type="button" onClick={addSelectedArtists} disabled={!selectedSuggestions.length}>
+                      {busy === "add-similar" ? "Adding…" : `Add selected (${selectedSuggestions.length})`}
+                    </button>
+                  </fieldset>
+                )}
+              </>
+            )}
+          </section>
         )}
 
         <div className="watchlist-head">

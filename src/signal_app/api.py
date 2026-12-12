@@ -34,6 +34,7 @@ from signal_app.domain import (
     NormalizedArtist,
     RefreshResultRead,
     ReleaseRead,
+    SimilarArtist,
     TrackedArtistRead,
     WatchlistRefreshRead,
 )
@@ -43,6 +44,7 @@ from signal_app.models import (
     Artist,
     ArtistExternalId,
     ArtistMetricSnapshot,
+    ArtistTracking,
     CollectionRun,
     DigestPublication,
     Release,
@@ -279,6 +281,30 @@ def search_artists(
         return provider.search_artists(q, limit=limit)
     except ProviderError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
+@app.get("/artists/{musicbrainz_id}/similar", response_model=list[SimilarArtist])
+def similar_artists(
+    musicbrainz_id: uuid.UUID,
+    session: Annotated[Session, Depends(get_session)],
+    provider: Annotated[ListenBrainzProvider, Depends(get_listenbrainz_provider)],
+) -> list[SimilarArtist]:
+    try:
+        suggestions = provider.get_similar_artists(musicbrainz_id)
+    except ProviderError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    watched = set(
+        session.scalars(
+            select(ArtistExternalId.external_id)
+            .join(ArtistTracking, ArtistTracking.artist_id == ArtistExternalId.artist_id)
+            .where(
+                ArtistTracking.status == "watched",
+                ArtistExternalId.provider == "musicbrainz",
+                ArtistExternalId.external_id.in_([artist.musicbrainz_id for artist in suggestions]),
+            )
+        )
+    )
+    return [artist for artist in suggestions if artist.musicbrainz_id not in watched]
 
 
 @app.post("/artists/import/{musicbrainz_id}", response_model=ImportedArtistResponse)
