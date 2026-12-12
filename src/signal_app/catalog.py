@@ -5,7 +5,7 @@ import uuid
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from signal_app.domain import NormalizedArtist, NormalizedRelease
+from signal_app.domain import ArtistRead, NormalizedArtist, NormalizedRelease
 from signal_app.models import Artist, ArtistExternalId, ArtistTracking, Release, ReleaseExternalId
 from signal_app.seed import seed_demo_snapshots_for_artist
 
@@ -19,6 +19,28 @@ def get_artist(session: Session, artist_id: uuid.UUID) -> Artist:
     if artist is None:
         raise ArtistNotFoundError(str(artist_id))
     return artist
+
+
+def find_musicbrainz_artist(session: Session, musicbrainz_id: str) -> Artist | None:
+    return session.scalar(
+        select(Artist)
+        .join(ArtistExternalId)
+        .where(
+            ArtistExternalId.provider == "musicbrainz",
+            ArtistExternalId.external_id == musicbrainz_id,
+        )
+    )
+
+
+def artist_to_read(artist: Artist) -> ArtistRead:
+    return ArtistRead(
+        id=str(artist.id),
+        name=artist.name,
+        sort_name=artist.sort_name,
+        country=artist.country,
+        disambiguation=artist.disambiguation,
+        external_ids={item.provider: item.external_id for item in artist.external_ids},
+    )
 
 
 def upsert_artist(

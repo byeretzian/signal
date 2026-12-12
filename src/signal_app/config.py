@@ -12,6 +12,7 @@ class Settings(BaseSettings):
 
     digest_review_database_url: SecretStr | None = None
     digest_review_token: SecretStr | None = None
+    signal_mcp_database_url: SecretStr | None = None
     database_url: str = "sqlite:///./signal.db"
     musicbrainz_base_url: str = "https://musicbrainz.org/ws/2"
     musicbrainz_contact: str = "local-development@example.invalid"

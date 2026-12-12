@@ -23,6 +23,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+mcp = ["mcp>=2.3,<3"]
 dev = [
   "mypy>=1.14,<2",
   "pytest>=8.3,<9",
