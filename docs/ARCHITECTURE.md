@@ -70,9 +70,9 @@ is https://developers.openai.com/api/docs/guides/function-calling.
 
 ### MCP as transport, not business logic
 
-Milestone 1 keeps the tool in-process. A future MCP server will translate protocol requests to the
-same typed catalog and analytics functions. No SQL or formulas should be reimplemented in an MCP
-handler.
+`signal_app.mcp_server` translates MCP requests to the same typed catalog and analytics functions
+the API uses, over a read-only session. No SQL or formulas are reimplemented in an MCP handler.
+Setup and client configuration are in `services/mcp/README.md`.
 
 ## Reliability
 
