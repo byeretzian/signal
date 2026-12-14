@@ -25,7 +25,12 @@ from signal_app.agent import (
     ToolExecution,
     is_growth_question,
 )
-from signal_app.catalog import ArtistNotFoundError, get_artist, import_artist
+from signal_app.catalog import (
+    ArtistNotFoundError,
+    artist_to_read,
+    get_artist,
+    import_artist,
+)
 from signal_app.config import Settings, get_settings
 from signal_app.db import get_session
 from signal_app.domain import (
@@ -146,17 +151,6 @@ def query_catalog(
             )
         ],
         caveats=["Counts reflect the ListenBrainz community."] if source == "listenbrainz" else [],
-    )
-
-
-def artist_to_read(artist: Artist) -> ArtistRead:
-    return ArtistRead(
-        id=str(artist.id),
-        name=artist.name,
-        sort_name=artist.sort_name,
-        country=artist.country,
-        disambiguation=artist.disambiguation,
-        external_ids={item.provider: item.external_id for item in artist.external_ids},
     )
 
 
