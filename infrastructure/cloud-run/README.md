@@ -91,3 +91,45 @@ pytest -q tests/integration/test_workflows.py
 ```
 
 Set `SIGNAL_TEST_POSTGRES_URL` to run the same suite against disposable Postgres schemas.
+
+## Reproduce an interrupted draft
+
+From the repository root, run these commands with Docker and the Python development dependencies
+installed. The PostgreSQL container and all observations in the test are disposable synthetic data.
+
+```sh
+docker run --rm -d --name signal-recovery-demo \
+  -e POSTGRES_USER=signal -e POSTGRES_PASSWORD=signal -e POSTGRES_DB=signal \
+  -p 127.0.0.1:55432:5432 postgres:17-alpine
+docker exec signal-recovery-demo pg_isready -U signal -d signal
+
+export SIGNAL_TEST_POSTGRES_URL=postgresql+psycopg://signal:signal@127.0.0.1:55432/signal
+pytest -q -s \
+  tests/integration/test_workflows.py::test_interrupted_draft_write_can_be_retried \
+  tests/integration/test_workflows.py::test_postgres_recovery_fences_stale_worker_and_publishes_once
+
+docker stop signal-recovery-demo
+```
+
+The first test rolls back an interrupted draft write after the claim has committed. The second
+holds the first worker in a controlled model call, advances the clock past the claim deadline,
+and checks that writes from the original worker are rejected both before and after replacement.
+It verifies two attempts, one growth draft, a required human approval, and one publication even
+when publish is replayed. Undo removes it from the active history and another publish call leaves
+it undone.
+
+To investigate an actual drafting failure, start with `GET /metrics/collection-status` and match
+the workflow and UTC date to the row below using the reviewer connection. The attempt array
+distinguishes `WorkerClaimExpired` from a completed attempt and records when a retry is eligible.
+The triggering execution identifier links back to the collection run. Apply revision
+`20261208_0006` before deploying the worker with this attempt history.
+
+```sql
+SELECT workflow, snapshot_date, trigger_input->>'execution' AS collection_execution,
+       drafted_at, claim_expires_at, attempt_count, failure_count, last_error,
+       next_retry_at, jsonb_pretty(attempts::jsonb) AS attempts
+FROM workflow_runs
+WHERE workflow = 'artist-growth'
+ORDER BY snapshot_date DESC
+LIMIT 1;
+```

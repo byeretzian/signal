@@ -13,6 +13,7 @@ GRANT INSERT (workflow, snapshot_date, queued_at, trigger_input) ON workflow_run
 
 GRANT SELECT ON artist_metric_snapshots, collection_runs, workflow_runs TO signal_drafter;
 GRANT UPDATE (draft, drafted_at, failure_count, last_error, last_failed_at, next_retry_at) ON workflow_runs TO signal_drafter;
+GRANT UPDATE (attempt_count, attempts, claim_token, claim_expires_at) ON workflow_runs TO signal_drafter;
 
 GRANT SELECT ON workflow_runs, digest_approvals TO signal_reviewer;
 GRANT INSERT ON digest_approvals TO signal_reviewer;

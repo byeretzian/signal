@@ -13,6 +13,18 @@ idempotent daily refreshes, and explicit provenance without manufacturing histor
 
 Explore the [public artist watchlist](https://byeretzian.github.io/signal/) to see the latest real observations and published digests. GitHub Pages refreshes after each hosted collection.
 
+## Three-minute portfolio review
+
+1. Open the [public watchlist](https://byeretzian.github.io/signal/) to see real ListenBrainz
+   observations served by GitHub Pages. The [daily run history](https://github.com/byeretzian/signal/actions/workflows/daily-collection.yml)
+   shows hosted collection and drafting.
+2. Follow the [architecture diagram](docs/ARCHITECTURE.md#context) from provider data to deterministic
+   tool output, review, and the public watchlist.
+3. Run the [PostgreSQL recovery walkthrough](infrastructure/cloud-run/README.md#reproduce-an-interrupted-draft)
+   or inspect the [repository CI runs](https://github.com/byeretzian/signal/actions/workflows/ci.yml).
+   The walkthrough uses labeled synthetic observations and a disposable database. The lease and
+   attempt history changes require the migration below before they run in the hosted worker.
+
 ## Why it exists
 
 Music questions often mix catalog knowledge with numerical claims. Signal separates those concerns:
@@ -190,7 +202,12 @@ attempt count, latest error class, and UTC retry eligibility. The next worker
 invocation can retry after one minute for the first failure and five minutes for
 the second. The daily schedule may run later. A third failure ends automatic
 retries for that run. Successful recovery clears the entry from the watchlist.
-Apply Alembic revision `20261128_0005` before deploying these worker and API changes.
+Workers commit a two-minute claim before drafting and release database transactions
+before model calls. A later worker records an expired claim as a failed attempt and
+applies the same retry delays. The original worker's result is discarded if its claim
+was reclaimed. `workflow_runs.attempts` records queue wait, measured execution time,
+error class, and retry time for each new attempt. An expired claim has no measured
+execution time. Apply Alembic revision `20261208_0006` before deploying these changes.
 
 ## Roadmap
 

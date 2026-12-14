@@ -5,17 +5,27 @@
 Signal must answer natural-language music questions without delegating numerical truth to an LLM.
 Milestone 1 proves the central execution loop while keeping local setup and failure diagnosis simple.
 
-```text
-Next.js web
-    │ JSON/HTTP
-    ▼
-FastAPI modular monolith
-    ├── catalog repositories ─────────┐
-    ├── deterministic analytics ──────┼── PostgreSQL
-    ├── LangGraph orchestration ──────┘
-    ├── MusicBrainz provider ─────────── MusicBrainz API
-    └── ListenBrainz provider ────────── ListenBrainz API
+```mermaid
+flowchart LR
+    Web[Operator web app] --> API[FastAPI and LangGraph]
+    API --> Tools[Typed catalog and deterministic analytics]
+    MB[MusicBrainz] --> Tools
+    Tools --> DB[(PostgreSQL)]
+
+    LB[ListenBrainz] --> Collect[Scheduled collector]
+    Collect -->|Snapshots and queued runs| DB
+    DB --> Draft[Draft worker]
+    Tools -->|Growth and freshness evidence| Draft
+    Draft -->|Draft and attempt history| DB
+    Reviewer[Human reviewer] -->|Approve exact draft hash| DB
+    DB --> Publisher[Publisher and undo]
+    Publisher -->|Publication| DB
+    DB -->|Read-only build| Pages[Public GitHub Pages watchlist]
 ```
+
+Production collection and the Pages build use GitHub Actions and Neon. The operator app can run
+locally. The [Cloud Run runbook](../infrastructure/cloud-run/README.md) documents another deployment
+of the same worker commands. The attempt-history path is verified by the local PostgreSQL walkthrough.
 
 ## Decisions
 
@@ -90,12 +100,14 @@ duration and outcome without logging credentials.
 
 ## Daily workflows
 
-Cloud Scheduler invokes one Cloud Run collector task at 02:00 UTC. A Postgres transaction
+GitHub Actions schedules daily collection. The same collector can run in Cloud Run. A Postgres transaction
 locks the UTC day's collection and uses per-artist savepoints to retain the successful
 observations when individual artists fail. The collection outcome and registered workflow
-triggers commit together. A separate drafter claims queued runs with row locks and commits
-a complete draft and its evidence in one transaction. Restarting before the commit leaves
-the run queued.
+triggers commit together. The drafter takes a short row lock to commit a token and expiry for its
+claim. It finishes reading evidence before calling the optional model and commits the draft only
+while it holds the active token. A later worker records an expired claim, applies bounded retry
+delays, and replaces the work using a new token. The stored attempt history records the wait,
+execution duration when known, error class, and retry time.
 
 The artist-growth digest uses `calculate_growth` on exact ListenBrainz endpoints 30 days
 apart and records IDs, dates, and listener counts in the reviewed draft. An optional model can

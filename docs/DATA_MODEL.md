@@ -83,7 +83,10 @@ change and `undefined_percentage`; Signal never substitutes an arbitrary denomin
 - `collection_runs` stores the latest attempt for each UTC observation date, including the
   execution identifier, completion time, and per-artist snapshot IDs or errors.
 - `workflow_runs` uses the workflow name and UTC date as its key. It retains the triggering
-  collection inputs, draft and evidence, tool timings, and model and prompt metadata.
+  collection inputs, draft and evidence, tool timings, and model and prompt metadata. The active
+  claim has a token and expiry. Attempt history records when work started and ended, queue wait,
+  measured execution duration, error class, and retry eligibility. Attempts that expired while
+  the worker was unreachable carry no measured execution duration.
 - `digest_approvals` records the reviewed draft hash, reviewer identity, and time.
 - `digest_publications` retains the exact approved payload and publish and undo timestamps
   and actors. Its foreign key requires the matching approval version.

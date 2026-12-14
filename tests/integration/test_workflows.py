@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import time
 import uuid
 from collections.abc import Iterator
 from datetime import timedelta
@@ -15,7 +16,7 @@ from sqlalchemy import Engine, create_engine, event, func, select, text
 from sqlalchemy.exc import IntegrityError, ProgrammingError
 from sqlalchemy.orm import Session
 
-from signal_app import review_api
+from signal_app import review_api, workflows
 from signal_app.api import app, collection_status, digest_history
 from signal_app.collect_metrics import collect
 from signal_app.config import Settings, get_settings
@@ -352,36 +353,126 @@ def test_review_api_requires_auth_and_approves_exact_draft(
             app.dependency_overrides.clear()
 
 
-def test_interrupted_draft_write_can_be_retried(workflow_db: Engine) -> None:
+def test_interrupted_draft_write_can_be_retried(
+    workflow_db: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
     with Session(workflow_db) as collector:
         seed_artist(collector, "interrupted")
         day = collect(collector, SyntheticProvider(), "synthetic-interruption").snapshot_date
 
     # Lose the worker after sending the draft to the database, before committing it.
     def interrupt_commit(worker: Session) -> None:
-        worker.flush()
-        raise ConnectionAbortedError("Simulated worker interruption")
+        if any(isinstance(run, WorkflowRun) and run.draft for run in worker.dirty):
+            worker.flush()
+            raise ConnectionAbortedError("Simulated worker interruption")
 
+    now = utc_now()
+    monkeypatch.setattr(workflows, "utc_now", lambda: now)
     with Session(workflow_db) as worker:
-        event.listen(worker, "before_commit", interrupt_commit, once=True)
+        event.listen(worker, "before_commit", interrupt_commit)
         with pytest.raises(ConnectionAbortedError, match="Simulated worker interruption"):
             draft_next(worker)
 
     with Session(workflow_db) as replacement:
         queued = replacement.get_one(WorkflowRun, (GROWTH, day))
         assert queued.draft is None and queued.drafted_at is None
-        recovered = draft_next(replacement)
-        assert recovered is queued and recovered.draft is not None
-        assert recovered.draft["trigger"]["execution"] == "synthetic-interruption"
+        assert queued.claim_token is not None and queued.attempt_count == 1
         remaining = draft_next(replacement)
         assert remaining is not None and remaining.workflow == FRESHNESS
         assert draft_next(replacement) is None
 
+        now += workflows.CLAIM_DURATION
+        assert draft_next(replacement) is None
+        assert queued.failure_count == 1 and queued.last_error == "WorkerClaimExpired"
+
+        now += workflows.RETRY_DELAYS[0]
+        recovered = draft_next(replacement)
+        assert recovered is queued and recovered.draft is not None
+        assert recovered.draft["trigger"]["execution"] == "synthetic-interruption"
+        assert recovered.attempt_count == 2
+        expired, completed = recovered.attempts
+        assert expired["execution_ms"] is None and expired["next_retry_at"]
+        assert completed["queue_wait_ms"] == 0 and completed["execution_ms"] >= 0
+        assert draft_next(replacement) is None
+
+
+def test_postgres_recovery_fences_stale_worker_and_publishes_once(
+    workflow_db: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if workflow_db.dialect.name != "postgresql":
+        pytest.skip("Requires PostgreSQL row locking")
+    with Session(workflow_db) as collector:
+        seed_artist(collector, "contention", history_source="listenbrainz")
+        day = collect(collector, SyntheticProvider(), "synthetic-portfolio-recovery").snapshot_date
+
+    with Session(workflow_db) as locked, Session(workflow_db) as worker:
+        locked.scalar(select(WorkflowRun).where(WorkflowRun.workflow == GROWTH).with_for_update())
+        skipped = workflows.claim_next(worker)
+        assert skipped is not None and skipped.workflow == FRESHNESS
+        workflows.finish_attempt(worker, skipped, time.monotonic(), draft={"finished": True})
+
+    with Session(workflow_db) as worker, Session(workflow_db) as replacement:
+        now = utc_now()
+        monkeypatch.setattr(workflows, "utc_now", lambda: now)
+
+        def replace_during_model(rows, *, model, api_key):
+            nonlocal now
+            assert not worker.in_transaction()
+            assert workflows.claim_next(replacement) is None
+            active = replacement.get_one(WorkflowRun, (GROWTH, day))
+            assert active.claim_token is not None
+            original_claim = workflows.DraftClaim(
+                active.workflow, active.snapshot_date, active.trigger_input, active.claim_token
+            )
+            now += workflows.CLAIM_DURATION
+            assert workflows.finish_attempt(
+                replacement, original_claim, time.monotonic(), draft={"stale": True}
+            ) is None
+            assert draft_next(replacement) is None
+
+            now += workflows.RETRY_DELAYS[0]
+            recovered = draft_next(replacement)
+            assert recovered is not None and recovered.workflow == GROWTH
+            assert recovered.draft and recovered.draft["trigger"]["execution"] == (
+                "synthetic-portfolio-recovery"
+            )
+            return {"highlight": 0, "stale": True}
+
+        monkeypatch.setattr(workflows, "choose_highlight", replace_during_model)
+        assert draft_next(worker, api_key="unused") is None
+        run = replacement.get_one(WorkflowRun, (GROWTH, day))
+        assert run.draft and "stale" not in run.draft
+        assert run.draft["results"][0]["evidence"]["percentage_change"] == 50
+        assert run.attempt_count == 2 and run.failure_count == 1
+        assert [attempt["error"] for attempt in run.attempts] == ["WorkerClaimExpired", None]
+        assert run.claim_token is None and run.next_retry_at is None
+        assert replacement.scalar(
+            select(func.count()).select_from(WorkflowRun).where(WorkflowRun.workflow == GROWTH)
+        ) == 1
+        draft_version = draft_hash(run.draft)
+        assert draft_next(worker) is None
+
+    with Session(workflow_db) as publisher, pytest.raises(ValueError, match="Human approval"):
+        publish(publisher, day, "synthetic-publisher")
+    with Session(workflow_db) as reviewer:
+        approve(reviewer, day, draft_version, "synthetic-reviewer")
+    with Session(workflow_db) as publisher:
+        publication = publish(publisher, day, "synthetic-publisher")
+        assert publication.draft_hash == draft_version
+        published_at = publication.published_at
+    with Session(workflow_db) as replay:
+        assert publish(replay, day, "synthetic-publisher").published_at == published_at
+        assert replay.scalar(select(func.count()).select_from(DigestPublication)) == 1
+        undo(replay, day, "synthetic-publisher")
+        assert digest_history(replay) == []
+        assert publish(replay, day, "synthetic-publisher").undone_at is not None
+
+    print("Synthetic recovery: expired claim -> rejected stale writes -> recovered draft")
+    print("Synthetic result: 2 attempts, 1 growth draft, 1 approved publication, undo verified")
+
 
 def test_failed_draft_is_visible_across_worker_restarts(workflow_db, monkeypatch):
     from dataclasses import replace
-
-    from signal_app import workflows
 
     with Session(workflow_db) as session:
         seed_artist(session, "retry")
@@ -403,6 +494,10 @@ def test_failed_draft_is_visible_across_worker_restarts(workflow_db, monkeypatch
             assert failure["workflow"] == GROWTH and failure["snapshot_date"] == day
             assert failure["failure_count"] == attempt
             assert failure["last_error"] == "ValueError"
+            run = operator.get_one(WorkflowRun, (GROWTH, day))
+            assert run.attempt_count == attempt
+            assert run.attempts[-1]["number"] == attempt
+            assert run.attempts[-1]["execution_ms"] >= 0
             retry = failure["next_retry_at"]
             if delay:
                 assert retry - failure["last_failed_at"] == timedelta(minutes=delay)
