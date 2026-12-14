@@ -35,7 +35,19 @@ jobs:
       - run: alembic upgrade head
         env:
           DATABASE_URL: postgresql+psycopg://signal:signal@localhost:5432/signal
-      - run: pytest --cov=signal_app --cov-report=term-missing
+      - run: pytest --ignore=tests/evals --cov=signal_app --cov-report=term-missing
+
+  artist-growth-evaluations:
+    name: Artist growth evaluations
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install '.[dev]'
+      - run: pytest -q tests/evals
 
   frontend:
     runs-on: ubuntu-latest
