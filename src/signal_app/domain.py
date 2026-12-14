@@ -33,6 +33,12 @@ class ArtistListeningMetrics(BaseModel):
     metadata: dict[str, Any] = Field(default_factory=dict)
 
 
+class SimilarArtist(BaseModel):
+    musicbrainz_id: str
+    name: str
+    recording_id: str
+
+
 class ArtistMetadataProvider(Protocol):
     def search_artists(self, query: str, *, limit: int = 10) -> list[NormalizedArtist]: ...
 

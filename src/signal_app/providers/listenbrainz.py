@@ -1,13 +1,15 @@
 from __future__ import annotations
 
 import time
+import uuid
 from collections.abc import Callable
+from typing import Any
 
 import httpx
 import structlog
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
-from signal_app.domain import ArtistListeningMetrics
+from signal_app.domain import ArtistListeningMetrics, SimilarArtist
 from signal_app.providers.errors import ProviderResponseError, ProviderUnavailableError
 
 logger = structlog.get_logger(__name__)
@@ -19,6 +21,12 @@ class ListenBrainzArtistPopularity(BaseModel):
     artist_mbid: str
     total_listen_count: int | None = Field(default=None, ge=0)
     total_user_count: int | None = Field(default=None, ge=0)
+
+
+class ListenBrainzSimilarRecording(BaseModel):
+    similar_artist_mbid: uuid.UUID
+    similar_artist_name: str = Field(min_length=1)
+    recording_mbid: uuid.UUID
 
 
 class ListenBrainzProvider:
@@ -53,17 +61,20 @@ class ListenBrainzProvider:
                     pass
         return 0.25 * (2.0 ** (attempt - 1))
 
-    def get_artist_metrics(self, artist_external_id: str) -> ArtistListeningMetrics:
-        path = "/1/popularity/artist"
+    def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        json: dict[str, Any] | None = None,
+        params: dict[str, str | int] | None = None,
+    ) -> httpx.Response:
         url = f"{self._base_url}{path}"
         for attempt in range(1, self._max_attempts + 1):
             response: httpx.Response | None = None
             started = time.monotonic()
             try:
-                response = self._client.post(
-                    url,
-                    json={"artist_mbids": [artist_external_id]},
-                )
+                response = self._client.request(method, url, json=json, params=params)
                 response.raise_for_status()
             except (httpx.TimeoutException, httpx.NetworkError) as exc:
                 if attempt == self._max_attempts:
@@ -91,23 +102,63 @@ class ListenBrainzProvider:
                 duration_ms=round((time.monotonic() - started) * 1000, 2),
                 rate_limit_remaining=response.headers.get("X-RateLimit-Remaining"),
             )
-            try:
-                payload = TypeAdapter(list[ListenBrainzArtistPopularity]).validate_python(
-                    response.json()
-                )
-            except (ValidationError, ValueError) as exc:
-                raise ProviderResponseError("Invalid ListenBrainz artist response") from exc
-            if len(payload) != 1 or payload[0].artist_mbid != artist_external_id:
-                raise ProviderResponseError("ListenBrainz returned an unexpected artist response")
-            popularity = payload[0]
-            return ArtistListeningMetrics(
-                source="listenbrainz",
-                external_id=popularity.artist_mbid,
-                listen_count=popularity.total_listen_count,
-                listener_count=popularity.total_user_count,
-                metadata={
-                    "artist_mbid": popularity.artist_mbid,
-                    "metric_semantics": "cumulative",
-                },
-            )
+            return response
         raise AssertionError("unreachable")
+
+    def get_artist_metrics(self, artist_external_id: str) -> ArtistListeningMetrics:
+        response = self._request(
+            "POST", "/1/popularity/artist", json={"artist_mbids": [artist_external_id]}
+        )
+        try:
+            payload = TypeAdapter(list[ListenBrainzArtistPopularity]).validate_python(
+                response.json()
+            )
+        except (ValidationError, ValueError) as exc:
+            raise ProviderResponseError("Invalid ListenBrainz artist response") from exc
+        if len(payload) != 1 or payload[0].artist_mbid != artist_external_id:
+            raise ProviderResponseError("ListenBrainz returned an unexpected artist response")
+        popularity = payload[0]
+        return ArtistListeningMetrics(
+            source="listenbrainz",
+            external_id=popularity.artist_mbid,
+            listen_count=popularity.total_listen_count,
+            listener_count=popularity.total_user_count,
+            metadata={
+                "artist_mbid": popularity.artist_mbid,
+                "metric_semantics": "cumulative",
+            },
+        )
+
+    def get_similar_artists(self, seed: uuid.UUID) -> list[SimilarArtist]:
+        response = self._request(
+            "GET",
+            f"/1/lb-radio/artist/{seed}",
+            params={
+                "mode": "medium",
+                "max_similar_artists": 20,
+                "max_recordings_per_artist": 1,
+                "pop_begin": 0,
+                "pop_end": 100,
+            },
+        )
+        try:
+            payload = TypeAdapter(dict[uuid.UUID, list[ListenBrainzSimilarRecording]])
+            artists = payload.validate_python(response.json())
+        except (ValidationError, ValueError) as exc:
+            raise ProviderResponseError("Invalid ListenBrainz similar artist response") from exc
+
+        suggestions = []
+        for artist_id, recordings in artists.items():
+            if artist_id == seed or not recordings:
+                continue
+            recording = recordings[0]
+            if recording.similar_artist_mbid != artist_id:
+                raise ProviderResponseError("ListenBrainz returned an unexpected similar artist")
+            suggestions.append(
+                SimilarArtist(
+                    musicbrainz_id=str(artist_id),
+                    name=recording.similar_artist_name,
+                    recording_id=str(recording.recording_mbid),
+                )
+            )
+        return sorted(suggestions, key=lambda artist: artist.name.casefold())

@@ -29,6 +29,7 @@ the agent explains verified tool output. When data is absent, it says so.
 - Use an OpenAI-backed structured planner when configured, with a deterministic offline fallback.
 - Refresh cumulative ListenBrainz listen and unique-listener counts into one daily snapshot.
 - Maintain a manually selected artist watchlist with daily collection status and manual refreshes.
+- Discover related artists through ListenBrainz and add selected suggestions in one batch.
 - Queue a reviewable artist-growth digest and a read-only freshness report after collection.
 - Explore the complete slice in a responsive Next.js interface.
 
@@ -163,6 +164,11 @@ caveats, run ID, and verified tool trace.
 Search for an artist and select a MusicBrainz result. Ask about their profile, catalog
 releases, or current ListenBrainz totals without changing the watchlist. Select
 **Add to watchlist** to collect daily snapshots for growth questions.
+
+Choose **Find similar artists** from an artist you searched for or already follow. Each
+ListenBrainz suggestion links to a recording in MusicBrainz. Check the artists you want
+to follow and choose **Add selected**. New artists start building growth history when
+their first real snapshot is collected.
 
 The `POST /query` endpoint accepts either a Signal `artist_id` or a `musicbrainz_id`.
 A MusicBrainz ID uses real ListenBrainz history by default when Signal has matching

@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import uuid
 from collections.abc import Iterator
 from datetime import date
 
+import httpx
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -12,6 +14,7 @@ from signal_app.config import Settings, get_settings
 from signal_app.db import get_session
 from signal_app.domain import ArtistListeningMetrics, NormalizedArtist, NormalizedRelease
 from signal_app.models import Artist, ArtistExternalId, ArtistMetricSnapshot, ArtistTracking
+from signal_app.providers.listenbrainz import ListenBrainzProvider
 
 
 class FakeListenBrainzProvider:
@@ -23,6 +26,46 @@ class FakeListenBrainzProvider:
             listener_count=1_250,
             metadata={"artist_mbid": artist_external_id, "metric_semantics": "cumulative"},
         )
+
+
+def test_similar_artists_only_suggests_untracked_artists(session: Session) -> None:
+    seed_id, watched_id, candidate_id, recording_id = [str(uuid.uuid4()) for _ in range(4)]
+    watched = Artist(name="Already watched", tracking=ArtistTracking(status="watched"))
+    watched.external_ids.append(ArtistExternalId(provider="musicbrainz", external_id=watched_id))
+    session.add(watched)
+    session.commit()
+
+    def artist_recording(artist_id: str, name: str) -> dict[str, str]:
+        return {
+            "similar_artist_mbid": artist_id,
+            "similar_artist_name": name,
+            "recording_mbid": recording_id,
+        }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == f"/1/lb-radio/artist/{seed_id}"
+        return httpx.Response(200, json={
+            seed_id: [artist_recording(seed_id, "Seed")],
+            watched_id: [artist_recording(watched_id, "Already watched")],
+            candidate_id: [artist_recording(candidate_id, "Discovery")],
+        })
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as upstream:
+        provider = ListenBrainzProvider(
+            base_url="https://listenbrainz.test", user_agent="Signal test", client=upstream
+        )
+        app.dependency_overrides[get_session] = lambda: session
+        app.dependency_overrides[get_listenbrainz_provider] = lambda: provider
+        try:
+            with TestClient(app) as client:
+                response = client.get(f"/artists/{seed_id}/similar")
+        finally:
+            app.dependency_overrides.clear()
+    assert response.status_code == 200
+    assert response.json() == [{
+        "musicbrainz_id": candidate_id, "name": "Discovery", "recording_id": recording_id,
+    }]
+    assert len(session.scalars(select(ArtistTracking)).all()) == 1
 
 
 def test_health_and_artist_not_found(session: Session) -> None:
